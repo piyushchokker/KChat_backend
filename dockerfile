@@ -3,13 +3,6 @@ FROM python:3.13-slim
 # Install uv
 RUN pip install --no-cache-dir uv
 
-# System dependencies for unstructured, tesseract, and PDF/image processing
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    tesseract-ocr \
-    poppler-utils \
-    libmagic1 \
-    && rm -rf /var/lib/apt/lists/*
 
 # Set work directory
 WORKDIR /app
@@ -27,4 +20,6 @@ COPY . .
 EXPOSE 8000
 
 # Start FastAPI and worker
+# CMD ["sh", "-c", "redis-server --daemonize yes && uvicorn app.main:app --host 0.0.0.0 --port 8000 & python -m app.services.rag"]
+
 CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port 8000 & python -m app.services.rag"]

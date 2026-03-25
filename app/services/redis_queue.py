@@ -1,12 +1,16 @@
 import os
 import json
 import redis.asyncio as redis
+from dotenv import load_dotenv
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+
+load_dotenv()
+REDIS_URL = os.getenv("REDIS_URL")
 QUEUE_NAME = "file_queue"
 
 r = redis.from_url(REDIS_URL, decode_responses=True)
 
+print("redis url : ",REDIS_URL)
 
 async def add_to_queue(metadata: dict):
     await r.rpush(QUEUE_NAME, json.dumps(metadata))
