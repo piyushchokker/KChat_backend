@@ -1,6 +1,7 @@
 import os
 from supabase import create_client, Client
 from dotenv import load_dotenv
+from datetime import datetime, timezone
 
 # Load environment variables from .env
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), ".env"), override=False)
@@ -83,3 +84,49 @@ class SupabaseClient:
             match_value=document_id,
             update_data={"status": status}
         )
+
+    # -------------------------
+    # SEMANTIC CACHE (cached_quries)
+    # -------------------------
+    def fetch_cached_query_by_id(self, cached_query_id: str):
+        response = (
+            self.client.table("cached_quries")
+            .select("*")
+            .eq("id", cached_query_id)
+            .limit(1)
+            .execute()
+        )
+        data = self._handle_response(response)
+        return data[0] if data else None
+
+    def mark_cached_query_vectorized(self, cached_query_id: str, normalized_query: str):
+        now_iso = datetime.now(timezone.utc).isoformat()
+        update_data = {
+            "normalized_query": normalized_query,
+            "is_vectorized": True,
+            "vectorized_at": now_iso,
+        }
+
+        response = (
+            self.client.table("cached_quries")
+            .update(update_data)
+            .eq("id", cached_query_id)
+            .execute()
+        )
+        return self._handle_response(response)
+
+    def increment_cached_query_hit_count(self, cached_query_id: str):
+        """
+        Best-effort: does not raise on failure (callers should treat failures as non-fatal).
+        Uses the DB helper function added via migration.
+        """
+        try:
+            response = self.client.rpc(
+                "increment_cached_quries_hit_count",
+                {"p_id": cached_query_id},
+            ).execute()
+            self._handle_response(response)
+        except Exception:
+            # Deliberately non-fatal for chat response path.
+            return False
+        return True

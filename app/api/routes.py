@@ -1,18 +1,26 @@
 import os
 import logging
 import httpx
+from typing import Optional
+import json
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from app.services.qdrant_client2 import VectorStoreService
+from app.services.supabase_client import SupabaseClient
+from app.services.semantic_cache import SemanticCacheService
 
 from app.services.redis_queue import add_to_queue
+from app.services.redis_queue import add_to_queue_named, SEMANTIC_CACHE_QUEUE_NAME
 
 
 
 vector_store = VectorStoreService(
     collection_name="my-collection",
 )
+
+supabase = SupabaseClient()
+semantic_cache = SemanticCacheService()
 
 # ---------- LOGGER ----------
 logger = logging.getLogger(__name__)
@@ -25,6 +33,74 @@ UPLOAD_FOLDER = "app/uploads"
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 http_client = httpx.AsyncClient(timeout=30.0)
+
+
+def _first(payload: dict, keys: list[str]):
+    for k in keys:
+        if k in payload and payload.get(k) is not None:
+            return payload.get(k)
+    return None
+
+
+def _unauthorized() -> JSONResponse:
+    return JSONResponse(status_code=401, content={"status": "unauthorized"})
+
+
+def _check_webhook_secret(request: Request) -> Optional[JSONResponse]:
+    expected = os.getenv("SUPABASE_WEBHOOK_SECRET")
+    provided = request.headers.get("x-webhook-secret")
+
+    if expected:
+        if not provided or provided != expected:
+            logger.warning("Webhook rejected due to invalid secret")
+            return _unauthorized()
+        return None
+
+    # Secret not configured: allow only for local/dev, and warn loudly.
+    app_env = os.getenv("APP_ENV") or os.getenv("ENV") or "development"
+    if str(app_env).lower() in ("prod", "production"):
+        logger.error("SUPABASE_WEBHOOK_SECRET is not configured in production; rejecting webhook")
+        return _unauthorized()
+
+    logger.warning("SUPABASE_WEBHOOK_SECRET is not set; allowing webhook in non-production env=%s", app_env)
+    return None
+
+
+def _truncate(s: Optional[str], n: int) -> Optional[str]:
+    if not isinstance(s, str):
+        return None
+    s = s.strip()
+    if len(s) <= n:
+        return s
+    return s[:n] + "..."
+
+
+def _sanitize_for_log(obj):
+    """
+    Prevent logging secrets / huge payloads.
+    """
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            lk = str(k).lower()
+            if lk in ("authorization", "x-webhook-secret", "supabase_key", "supabase_service_role", "api-key"):
+                out[k] = "[redacted]"
+            elif lk in ("answer",):
+                # Don't log full answers; log length and a short preview.
+                if isinstance(v, str):
+                    out[k] = {"len": len(v), "preview": _truncate(v, 200)}
+                else:
+                    out[k] = {"len": None, "preview": None}
+            elif lk in ("query", "normalized_query"):
+                out[k] = _truncate(v, 200) if isinstance(v, str) else v
+            else:
+                out[k] = _sanitize_for_log(v)
+        return out
+    if isinstance(obj, list):
+        return [_sanitize_for_log(x) for x in obj[:20]]
+    if isinstance(obj, str):
+        return _truncate(obj, 500)
+    return obj
 
 
 @router.get("/")
@@ -135,4 +211,89 @@ async def delete_document(request: Request):
 
     except Exception:
         logger.exception("Error while deleting document")
+        return JSONResponse(status_code=500, content={"status": "error"})
+
+
+@router.post("/cache-query")
+async def cache_query_webhook(request: Request):
+    """
+    Supabase Database Webhook receiver for INSERTs on public.cached_quries.
+    Works with Supabase's default webhook JSON shape.
+    """
+    auth_error = _check_webhook_secret(request)
+    if auth_error is not None:
+        return auth_error
+
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            return JSONResponse(status_code=400, content={"status": "bad_request", "reason": "invalid_json"})
+
+        # Debug logging of incoming webhook payload (sanitized).
+        if os.getenv("WEBHOOK_DEBUG_LOG_PAYLOAD", "true").lower() in ("1", "true", "yes", "on"):
+            try:
+                logger.info(
+                    "cache-query webhook received | headers=%s",
+                    json.dumps(_sanitize_for_log(dict(request.headers)), ensure_ascii=True),
+                )
+                logger.info(
+                    "cache-query webhook received | payload=%s",
+                    json.dumps(_sanitize_for_log(payload), ensure_ascii=True),
+                )
+                if os.getenv("WEBHOOK_DEBUG_PRINT", "false").lower() in ("1", "true", "yes", "on"):
+                    print("cache-query webhook received headers=", json.dumps(_sanitize_for_log(dict(request.headers)), ensure_ascii=True))
+                    print("cache-query webhook received payload=", json.dumps(_sanitize_for_log(payload), ensure_ascii=True))
+            except Exception:
+                logger.exception("Failed to log webhook payload (sanitized)")
+
+        event_type = _first(payload, ["type", "eventType", "event_type", "event"])
+        table = _first(payload, ["table", "table_name", "tablename"])
+        schema = _first(payload, ["schema", "schema_name"]) or "public"
+
+        # Supabase default payload uses "record" for the new row.
+        record = _first(payload, ["record", "new_record", "new", "row"])
+        if record is None and isinstance(payload.get("data"), dict):
+            record = _first(payload["data"], ["record", "new_record", "new", "row"])
+
+        if not isinstance(record, dict):
+            return JSONResponse(status_code=400, content={"status": "bad_request", "reason": "missing_record"})
+
+        logger.info(
+            "cache-query webhook parsed | event=%s table=%s schema=%s record_id=%s query_preview=%s answer_len=%s",
+            event_type,
+            table,
+            schema,
+            record.get("id"),
+            _truncate(record.get("query"), 120),
+            len(record.get("answer")) if isinstance(record.get("answer"), str) else None,
+        )
+
+        if table != "cached_quries":
+            logger.info("Webhook skipped (wrong table) table=%s schema=%s", table, schema)
+            return {"status": "skipped", "reason": "wrong_table", "table": table, "schema": schema}
+
+        if str(event_type).upper() != "INSERT":
+            logger.info("Webhook skipped (unsupported event) event=%s table=%s", event_type, table)
+            return {"status": "skipped", "reason": "unsupported_event", "event": event_type, "table": table}
+
+        row_id = record.get("id")
+        if not row_id:
+            return JSONResponse(status_code=400, content={"status": "bad_request", "reason": "missing_id"})
+
+        # Enqueue for background processing (Redis worker) to keep webhook fast and resilient.
+        await add_to_queue_named(
+            SEMANTIC_CACHE_QUEUE_NAME,
+            {
+                "cached_query_id": str(row_id),
+                "event": "INSERT",
+                "table": "cached_quries",
+                "schema": schema,
+                "attempt": 0,
+            },
+        )
+        logger.info("Semantic cache job queued id=%s queue=%s", row_id, SEMANTIC_CACHE_QUEUE_NAME)
+        return {"status": "queued", "id": str(row_id)}
+
+    except Exception:
+        logger.exception("cache-query webhook processing failed")
         return JSONResponse(status_code=500, content={"status": "error"})

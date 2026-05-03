@@ -35,10 +35,10 @@ class VectorStoreService():
         embedding_model: Optional[str] = None,
         vector_size: int = 3072,  # text-embedding-3-large
         
-        enable_on_disk = True,
-        enable_quantization = True,
-        enable_optimizers = False,
-        enable_on_disk_payload = True,
+        enable_on_disk = None,
+        enable_quantization = None,
+        enable_optimizers = None,
+        enable_on_disk_payload = None,
     ):
         # 1. Fail fast on missing credentials
         self.url = os.getenv("QDRANT_URL")
@@ -53,10 +53,24 @@ class VectorStoreService():
         self.upsert_timeout = int(os.getenv("QDRANT_UPSERT_TIMEOUT_SECONDS", "180"))
         self.upload_batch_size = max(1, int(os.getenv("QDRANT_UPLOAD_BATCH_SIZE", "24")))
 
-        self.enable_on_disk = enable_on_disk
-        self.enable_quantization = enable_quantization
-        self.enable_optimizers = enable_optimizers
-        self.enable_on_disk_payload = enable_on_disk_payload
+        # Performance tuning (defaults are configurable via env)
+        # For blazing-fast search, prefer in-RAM vectors/payload and (optionally) quantization in RAM.
+        def _env_bool(name: str, default: str) -> bool:
+            return os.getenv(name, default).lower() in ("1", "true", "yes", "on")
+
+        self.enable_on_disk = _env_bool("QDRANT_ON_DISK_VECTORS", "false") if enable_on_disk is None else bool(enable_on_disk)
+        self.enable_on_disk_payload = _env_bool("QDRANT_ON_DISK_PAYLOAD", "false") if enable_on_disk_payload is None else bool(enable_on_disk_payload)
+        self.enable_quantization = _env_bool("QDRANT_ENABLE_QUANTIZATION", "true") if enable_quantization is None else bool(enable_quantization)
+        self.enable_optimizers = _env_bool("QDRANT_ENABLE_OPTIMIZERS", "false") if enable_optimizers is None else bool(enable_optimizers)
+
+        self.hnsw_m = int(os.getenv("QDRANT_HNSW_M", "32"))
+        self.hnsw_ef_construct = int(os.getenv("QDRANT_HNSW_EF_CONSTRUCT", "256"))
+        self.quantile = float(os.getenv("QDRANT_QUANTILE", "0.99"))
+        self.quant_always_ram = _env_bool("QDRANT_QUANT_ALWAYS_RAM", "true")
+
+        # Hybrid retrieval is slower than dense-only (extra sparse embedding + scoring).
+        # Make it configurable so you can trade quality vs latency.
+        self.retrieval_mode = os.getenv("QDRANT_RETRIEVAL_MODE", "HYBRID").upper()
 
         try:
             self.client = self._init_client()
@@ -171,65 +185,81 @@ class VectorStoreService():
 
     def _ensure_collection(self):
         try:
-            if not self.client.collection_exists(self.collection_name):
+            # More reliable than collection_exists(): try fetching collection info first.
+            try:
+                self.client.get_collection(self.collection_name)
+                logger.info("Collection '%s' exists.", self.collection_name)
+                return
+            except UnexpectedResponse as e:
+                # Qdrant returns 404 when the collection does not exist.
+                if getattr(e, "status_code", None) != 404:
+                    raise
 
-                logger.info(f"Collection '{self.collection_name}' not found. Creating it...")
+            logger.info("Collection '%s' not found. Creating it...", self.collection_name)
 
-                # -------- VECTORS CONFIG --------
-                vectors_config = {
-                    "dense": VectorParams(
-                        size=self.vector_size,
-                        distance=Distance.COSINE,
-                        on_disk=self.enable_on_disk  # toggle
+            # -------- VECTORS CONFIG --------
+            vectors_config = {
+                "dense": VectorParams(
+                    size=self.vector_size,
+                    distance=Distance.COSINE,
+                    on_disk=self.enable_on_disk,  # toggle
+                )
+            }
+
+            # -------- SPARSE CONFIG --------
+            sparse_config = {
+                "sparse": SparseVectorParams(
+                    index=SparseIndexParams(on_disk=self.enable_on_disk)
+                )
+            }
+
+            # -------- HNSW --------
+            hnsw_config = HnswConfigDiff(
+                m=self.hnsw_m,
+                ef_construct=self.hnsw_ef_construct,
+            )
+
+            # -------- OPTIONAL CONFIGS --------
+            quantization_config = None
+            if self.enable_quantization:
+                quantization_config = ScalarQuantization(
+                    scalar=ScalarQuantizationConfig(
+                        type="int8",
+                        quantile=self.quantile,
+                        always_ram=self.quant_always_ram,
                     )
-                }
-
-                # -------- SPARSE CONFIG --------
-                sparse_config = {
-                    "sparse": SparseVectorParams(
-                        index=SparseIndexParams(on_disk=self.enable_on_disk)
-                        
-                    )
-                }
-
-                # -------- HNSW --------
-                hnsw_config = HnswConfigDiff(
-                    m=32,
-                    ef_construct=256,
                 )
 
-                # -------- OPTIONAL CONFIGS --------
-                quantization_config = None
-                if self.enable_quantization:
-                    quantization_config = ScalarQuantization(
-                        scalar=ScalarQuantizationConfig(
-                            type="int8",
-                            quantile=0.99,
-                            always_ram=False
-                        )
-                    )
-
-                optimizers_config = None
-                if self.enable_optimizers:
-                    optimizers_config = OptimizersConfigDiff(
-                        indexing_threshold=10000,
-                        memmap_threshold=10000
-                    )
-
-                # -------- CREATE COLLECTION --------
-                self.client.create_collection(
-                    collection_name=self.collection_name,
-
-                    vectors_config=vectors_config,
-                    sparse_vectors_config=sparse_config,
-                    hnsw_config=hnsw_config,
-
-                    quantization_config=quantization_config,   # toggle
-                    optimizers_config=optimizers_config,       # toggle
-                    on_disk_payload=self.enable_on_disk_payload  # toggle
+            optimizers_config = None
+            if self.enable_optimizers:
+                optimizers_config = OptimizersConfigDiff(
+                    indexing_threshold=10000,
+                    memmap_threshold=10000,
                 )
 
-                logger.info(f"Collection '{self.collection_name}' created successfully.")
+            # -------- CREATE COLLECTION --------
+            logger.info(
+                "Creating collection '%s' (on_disk_vectors=%s on_disk_payload=%s quant=%s quant_always_ram=%s retrieval_mode=%s)",
+                self.collection_name,
+                self.enable_on_disk,
+                self.enable_on_disk_payload,
+                self.enable_quantization,
+                self.quant_always_ram,
+                self.retrieval_mode,
+            )
+            self.client.create_collection(
+                collection_name=self.collection_name,
+                vectors_config=vectors_config,
+                sparse_vectors_config=sparse_config,
+                hnsw_config=hnsw_config,
+                quantization_config=quantization_config,  # toggle
+                optimizers_config=optimizers_config,      # toggle
+                on_disk_payload=self.enable_on_disk_payload,  # toggle
+            )
+
+            # Verify creation
+            self.client.get_collection(self.collection_name)
+            logger.info("Collection '%s' created successfully.", self.collection_name)
         except UnexpectedResponse as e:
             logger.error(f"Qdrant API error while ensuring collection: {e}")
             raise
@@ -240,14 +270,19 @@ class VectorStoreService():
             max_retries=3 # Built-in Langchain retries for OpenAI rate limits
         )
 
-        sparse_embeddings = FastEmbedSparse(model_name="Qdrant/bm25")
+        # Only initialize sparse embeddings when needed (hybrid); this avoids extra overhead
+        # when running dense-only retrieval for lower latency.
+        use_hybrid = self.retrieval_mode == "HYBRID"
+        sparse_embeddings = FastEmbedSparse(model_name="Qdrant/bm25") if use_hybrid else None
+
+        retrieval_mode = RetrievalMode.HYBRID if use_hybrid else RetrievalMode.DENSE
 
         return QdrantVectorStore(
             client=self.client,
             collection_name=self.collection_name,
             embedding=embeddings,
             sparse_embedding=sparse_embeddings,
-            retrieval_mode=RetrievalMode.HYBRID,
+            retrieval_mode=retrieval_mode,
             vector_name="dense",
             sparse_vector_name="sparse",
         )

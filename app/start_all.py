@@ -16,3 +16,9 @@ subprocess.Popen(
     [sys.executable, "-m", "app.services.rag"],
     cwd=root_dir
 )
+
+# Start semantic cache worker
+subprocess.Popen(
+    [sys.executable, "-m", "app.workers.semantic_cache_worker"],
+    cwd=root_dir
+)

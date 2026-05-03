@@ -69,18 +69,56 @@ TEXT CONTENT:
                     prompt_text += f"Table {i+1}:\n{table}\n\n"
 
             prompt_text += """
-YOUR TASK:
-Generate a comprehensive, searchable description that covers:
+You are an expert information extractor for Retrieval-Augmented Generation (RAG) systems.
+Your task is to convert the given document (text, tables, and any extracted image descriptions) into a clean, structured, and search-optimized semantic summary.
 
-1. Key facts, numbers, and data points from text and tables
-2. Main topics and concepts discussed  
-3. Questions this content could answer
-4. Visual content analysis (charts, diagrams, patterns in images)
-5. Alternative search terms users might use
+STRICT RULES:
+Do NOT copy spelling mistakes, formatting issues, or raw artifacts from the input.
+Do NOT preserve noise, broken sentences, or OCR errors.
+Normalize language into clear, correct, and professional English.
+Focus on meaning, not wording.
+Do NOT hallucinate facts not present in the input.
+OUTPUT FORMAT (MANDATORY):
+1. Key Facts & Data Points
 
-Make it detailed and searchable - prioritize findability over brevity.
+Extract important factual information such as:
 
-SEARCHABLE DESCRIPTION:
+Numbers, statistics, metrics
+Definitions
+Entities (people, places, systems, organizations)
+Table insights (if present)
+Key outcomes or conclusions
+2. Main Topics & Concepts
+
+List the core themes and subject areas covered in the document.
+Group related ideas together.
+
+3. Potential User Questions This Content Can Answer
+
+Generate realistic user queries that this document can help answer in a RAG system.
+Focus on natural search-style questions, for example:
+
+“What is ...?”
+“How does ... work?”
+“What are the features of ...?”
+4. Visual Content Insights (if applicable)
+
+If tables, charts, or images are present:
+
+Summarize what they represent
+Extract patterns, trends, or comparisons
+Describe insights in words (do NOT describe visuals literally unless needed)
+5. Alternative Search Terms / Keywords
+
+Provide a list of:
+
+Synonyms
+Related technical terms
+Abbreviations
+Alternative phrasings users might search for
+FINAL GOAL:
+
+Produce a clean, retrieval-optimized knowledge representation that improves semantic search accuracy in a vector database system.
 """
 
             message_content = [{"type": "text", "text": prompt_text}]
@@ -152,7 +190,6 @@ async def process_chunk(chunk, llm, semaphore, index, total,file_metadata):
             
         }
     )
-
 
 # -----------------------------
 # Main Async Pipeline
