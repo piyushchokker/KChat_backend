@@ -4,6 +4,19 @@ import os
 import asyncio
 from unstructured_client import UnstructuredClient
 from unstructured_client.models import operations, shared
+from typing import Any, List, Dict
+from unstructured.staging.base import convert_to_dict, elements_from_dicts
+
+
+TEXT_LIKE_TYPES = {
+    "Text",
+    "Title",
+    "NarrativeText",
+    "ListItem",
+    "CompositeElement",
+    "Header",
+    "UncategorizedText"
+}
 
 
 UNSTRUCTURED_API_URL = os.getenv(
@@ -27,7 +40,7 @@ async def create_job(client : UnstructuredClient, file, file_name):
                     "infer_table_structure": True,
                     "exclude_elements": [],
                     "coordinates": False,
-                    "extract_image_block_types": ["Image", "Table"],
+                    "extract_image_block_types": [],
                 },
             }
         ],
@@ -123,13 +136,82 @@ def create_chunks_by_title(elements):
     
     chunks = chunk_by_title(
         elements, # The parsed PDF elements from previous step
-        max_characters=1500, # Hard limit - never exceed 1500 characters per chunk
-        new_after_n_chars=1200, # Try to start a new chunk after 1200 characters
-        combine_text_under_n_chars=200 # Merge tiny chunks under 200 chars with neighbors
+        max_characters=50000, # Hard limit - never exceed 1500 characters per chunk
+        new_after_n_chars=40000, # Try to start a new chunk after 1200 characters
+        combine_text_under_n_chars=1000 # Merge tiny chunks under 200 chars with neighbors
     )
     
     print(f"✅ Created {len(chunks)} chunks")
     return chunks
 
-def create_LangchainDocument(chunks,record):
-    ...
+
+from typing import Any, Dict, List
+
+from unstructured.staging.base import convert_to_dict, elements_from_dicts
+
+
+TEXT_LIKE_TYPES = {
+    "Text",
+    "Title",
+    "NarrativeText",
+    "ListItem",
+    "CompositeElement",
+    "UncategorizedText",
+}
+
+
+def merge_short_text_before_table_using_dicts(
+    elements: List[Any],
+    max_text_chars: int = 50,
+) -> List[Any]:
+    """
+    Merges only:
+        short text-like element + immediately next Table
+
+    Leaves every other Unstructured element untouched.
+    Output is again List[Element], not dicts.
+    """
+
+    element_dicts: List[Dict[str, Any]] = convert_to_dict(elements)
+    merged_dicts: List[Dict[str, Any]] = []
+
+    i = 0
+
+    while i < len(element_dicts):
+        current = element_dicts[i]
+
+        current_type = current.get("type")
+        current_text = (current.get("text") or "").strip()
+
+            
+
+        if i + 1 < len(element_dicts):
+            next_element = element_dicts[i + 1]
+
+            next_type = next_element.get("type")
+            next_text = (next_element.get("text") or "").strip()
+
+            if (
+                current_type in TEXT_LIKE_TYPES
+                and len(current_text) <= max_text_chars
+                and next_type == "Table"
+            ):
+                merged_table_dict = {
+                    **next_element,
+                    "type": "Table",
+                    "text": f"{current_text}\n\n{next_text}",
+                    "metadata": {
+                        **(next_element.get("metadata") or {}),
+                        "merged_previous_text": current_text,
+                        "merged_previous_type": current_type,
+                    },
+                }
+
+                merged_dicts.append(merged_table_dict)
+                i += 2
+                continue
+
+        merged_dicts.append(current)
+        i += 1
+
+    return elements_from_dicts(merged_dicts)

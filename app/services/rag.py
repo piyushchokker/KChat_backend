@@ -1,16 +1,13 @@
 import logging
 import os
 import asyncio
-from dotenv import load_dotenv
 from unstructured.staging.base import elements_from_dicts
 
 from app.workers.document_worker import process_job
 from app.services.redis_queue import pop_from_queue
-from app.utils.chunking import process_file_with_unstructured, create_chunks_by_title
-from app.utils.ai_enhanced_docs import summarise_chunks_async
-from app.services.qdrant_client2 import VectorStoreService
-from langchain_openai import OpenAIEmbeddings
-from app.services.supabase_client import SupabaseClient
+from app.utils.chunking import process_file_with_unstructured, create_chunks_by_title ,merge_short_text_before_table_using_dicts
+from app.utils.ai_enhanced_docs2 import summarise_chunks_async
+from app.core.resources import get_supabase, get_vector_store
 
 
 # ---------------- LOGGING CONFIG ----------------
@@ -22,27 +19,15 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 # ------------------------------------------------
 
-
-load_dotenv()
-
 UNSTRUCTURED_API_KEY = os.getenv("UNSTRUCTURED_API_KEY")
-
-embeddings = OpenAIEmbeddings(
-    model="text-embedding-3-large",
-)
-
-qdrant_client = VectorStoreService(
-    collection_name="my-collection",
-    embedding_model="text-embedding-3-large"
-)
-
-# ---------------- supabase client ----------------
-supabase_client = SupabaseClient()
 
 
 
 async def rag():
     logger.info("RAG Worker Started")
+
+    supabase_client = get_supabase()
+    qdrant_client = get_vector_store()
 
     while True:
 
@@ -60,13 +45,14 @@ async def rag():
 
             try:
                 # 1️⃣ Process & Save file
-                response, saved_filename, original_filename, file_unique_id = await process_job(job,supabase_client.client)
+                response, saved_filename, original_filename, file_unique_id = await process_job(job, supabase_client.client)
 
                 supabase_client.update_document_status(document_id=file_unique_id, status="processing")
 
                 logger.info(f"File processed | saved={saved_filename}")
 
                 # 2️⃣ Partition document
+
                 elements_json = await process_file_with_unstructured(
                     file=response,
                     UNSTRUCTURED_API_KEY=UNSTRUCTURED_API_KEY,
@@ -81,14 +67,14 @@ async def rag():
                 # 3️⃣ Convert to elements
                 elements = elements_from_dicts(elements_json)
 
+                merged_elements=merge_short_text_before_table_using_dicts(elements, max_text_chars=50)
                 # 4️⃣ Chunking
-                chunks = create_chunks_by_title(elements)
+                chunks = create_chunks_by_title(merged_elements)
+
 
                 supabase_client.update_document_status(document_id=file_unique_id, status="chunked")
 
                 logger.info(f"Chunks created: {len(chunks)}")
-
-
 
                 # 5️⃣ AI summarisation
                 summarised_chunks = await summarise_chunks_async(chunks,job['record'])

@@ -1,8 +1,7 @@
 import asyncio
 import os
-import sys
-import httpx
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
+
+from app.core.resources import get_http_client
 from app.services.supabase_client import SupabaseClient
 
 
@@ -26,37 +25,14 @@ async def process_job(job,supabase: SupabaseClient):
     if not signed_url:
         return
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        response = await client.get(signed_url)
+    client = get_http_client()
+    response = await client.get(signed_url)
 
     if response.status_code != 200:
         return
 
     filename = f"{file_unique_id}_{original_filename}"
 
-    # # # # # # # # #      save direct to memory       # # # # # # # # # # # # 
-
-    # save_path = os.path.join(UPLOAD_FOLDER, filename)
-
-    # async with aiofiles.open(save_path, "wb") as f:
-    #     await f.write(response.content)
-
-
-    # this piece of code is written to dump the Json of the file alongside 
-
-    # metadata = {
-    #     "unique_id": file_unique_id,
-    #     "filename": filename,
-    #     "original_filename": original_filename,
-    #     "save_path": save_path,
-    #     "record": job["record"],
-    #     "signed_url": signed_url
-    # }
-
-    # metadata_path = save_path + ".json"
-
-    # async with aiofiles.open(metadata_path, "w", encoding="utf-8") as meta_f:
-    #     await meta_f.write(json.dumps(metadata, ensure_ascii=False, indent=2))
 
     print(f"Processed: {filename}")
     return response.content,filename,original_filename,file_unique_id

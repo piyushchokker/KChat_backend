@@ -1,26 +1,17 @@
 import os
 import logging
-import httpx
+import time
+import asyncio
 from typing import Optional
 import json
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from app.services.qdrant_client2 import VectorStoreService
-from app.services.supabase_client import SupabaseClient
-from app.services.semantic_cache import SemanticCacheService
+from app.core.resources import get_redis, get_supabase, get_vector_store
 
 from app.services.redis_queue import add_to_queue
 from app.services.redis_queue import add_to_queue_named, SEMANTIC_CACHE_QUEUE_NAME
 
-
-
-vector_store = VectorStoreService(
-    collection_name="my-collection",
-)
-
-supabase = SupabaseClient()
-semantic_cache = SemanticCacheService()
 
 # ---------- LOGGER ----------
 logger = logging.getLogger(__name__)
@@ -31,8 +22,6 @@ router = APIRouter()
 
 UPLOAD_FOLDER = "app/uploads"
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-
-http_client = httpx.AsyncClient(timeout=30.0)
 
 
 def _first(payload: dict, keys: list[str]):
@@ -103,10 +92,61 @@ def _sanitize_for_log(obj):
     return obj
 
 
+def _ms(start: float) -> int:
+    return int((time.perf_counter() - start) * 1000)
+
+
 @router.get("/")
 def health_check():
     logger.info("Health check endpoint called")
-    return {"status": "running"}
+    return {"message": "Backend API is running."}
+
+
+@router.get("/health/deps")
+async def health_deps():
+    """
+    Lightweight runtime dependency checks.
+
+    - Qdrant: VectorStoreService.health_check()
+    - Redis: PING
+    - Supabase: minimal SELECT against SUPABASE_HEALTH_TABLE (default: file_job)
+    """
+    results: dict[str, object] = {"status": "ok", "deps": {}}
+
+    qdrant_start = time.perf_counter()
+    try:
+        ok = await asyncio.to_thread(get_vector_store().health_check)
+        results["deps"]["qdrant"] = {"ok": bool(ok), "latency_ms": _ms(qdrant_start)}
+        if not ok:
+            results["status"] = "degraded"
+    except Exception as e:
+        results["deps"]["qdrant"] = {"ok": False, "latency_ms": _ms(qdrant_start), "error": str(e)[:300]}
+        results["status"] = "degraded"
+
+    redis_start = time.perf_counter()
+    try:
+        r = get_redis()
+        pong = await r.ping()
+        results["deps"]["redis"] = {"ok": bool(pong), "latency_ms": _ms(redis_start)}
+        if not pong:
+            results["status"] = "degraded"
+    except Exception as e:
+        results["deps"]["redis"] = {"ok": False, "latency_ms": _ms(redis_start), "error": str(e)[:300]}
+        results["status"] = "degraded"
+
+    supabase_start = time.perf_counter()
+    table = os.getenv("SUPABASE_HEALTH_TABLE", "file_job")
+    try:
+        def _probe() -> None:
+            get_supabase().client.table(table).select("id").limit(1).execute()
+
+        await asyncio.to_thread(_probe)
+        results["deps"]["supabase"] = {"ok": True, "latency_ms": _ms(supabase_start), "table": table}
+    except Exception as e:
+        results["deps"]["supabase"] = {"ok": False, "latency_ms": _ms(supabase_start), "table": table, "error": str(e)[:300]}
+        results["status"] = "degraded"
+
+    return results
 
 
 @router.post("/new-document")
@@ -183,7 +223,7 @@ async def delete_document(request: Request):
 
         print(f"Delete request received | file_id={file_unique_id}")
 
-        vector_store.delete_file(file_unique_id)
+        get_vector_store().delete_file(file_unique_id)
 
 
         print()

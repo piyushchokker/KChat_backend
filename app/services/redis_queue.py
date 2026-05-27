@@ -1,23 +1,19 @@
-import os
 import json
-import redis.asyncio as redis
-from dotenv import load_dotenv
+import os
+
+from app.core.resources import get_redis
 
 
-load_dotenv()
-REDIS_URL = os.getenv("REDIS_URL")
 QUEUE_NAME = os.getenv("REDIS_QUEUE_NAME", "file_queue")
 SEMANTIC_CACHE_QUEUE_NAME = os.getenv("SEMANTIC_CACHE_QUEUE_NAME", "semantic_cache_queue")
 
-r = redis.from_url(REDIS_URL, decode_responses=True)
-
-print("redis url : ",REDIS_URL)
-
 async def add_to_queue(metadata: dict):
+    r = get_redis()
     await r.rpush(QUEUE_NAME, json.dumps(metadata))
 
 
 async def add_to_queue_named(queue_name: str, metadata: dict):
+    r = get_redis()
     await r.rpush(queue_name, json.dumps(metadata))
 
 # async def blpeek():
@@ -27,6 +23,7 @@ async def add_to_queue_named(queue_name: str, metadata: dict):
 
 
 async def pop_from_queue():
+    r = get_redis()
     item = await r.blpop(QUEUE_NAME)
     if item:
         _, value = item
@@ -35,6 +32,7 @@ async def pop_from_queue():
 
 
 async def pop_from_queue_named(queue_name: str):
+    r = get_redis()
     item = await r.blpop(queue_name)
     if item:
         _, value = item
@@ -43,10 +41,12 @@ async def pop_from_queue_named(queue_name: str):
 
 
 async def get_queue_length():
+    r = get_redis()
     return await r.llen(QUEUE_NAME)
 
 
 async def peek_queue():
+    r = get_redis()
     item = await r.lindex(QUEUE_NAME, 0)
     if item:
         return json.loads(item)
@@ -54,4 +54,5 @@ async def peek_queue():
 
 
 async def close_redis():
+    r = get_redis()
     await r.close()

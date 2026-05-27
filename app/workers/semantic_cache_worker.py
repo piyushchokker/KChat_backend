@@ -7,8 +7,7 @@ from app.services.redis_queue import (
     add_to_queue_named,
     pop_from_queue_named,
 )
-from app.services.semantic_cache import SemanticCacheService
-from app.services.supabase_client import SupabaseClient
+from app.core.resources import get_semantic_cache, get_supabase
 
 
 logging.basicConfig(
@@ -21,8 +20,8 @@ logger = logging.getLogger(__name__)
 async def semantic_cache_worker():
     logger.info("Semantic Cache Worker started queue=%s", SEMANTIC_CACHE_QUEUE_NAME)
 
-    supabase = SupabaseClient()
-    semantic_cache = SemanticCacheService()
+    supabase = get_supabase()
+    semantic_cache = get_semantic_cache()
 
     max_retries = int(os.getenv("SEMANTIC_CACHE_JOB_MAX_RETRIES", "5"))
 
@@ -79,4 +78,3 @@ async def semantic_cache_worker():
 
 if __name__ == "__main__":
     asyncio.run(semantic_cache_worker())
-
