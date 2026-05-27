@@ -1,6 +1,7 @@
 import os
 import logging
 import uuid
+import hashlib
 from typing import List, Optional, Tuple
 
 from qdrant_client import QdrantClient
@@ -102,8 +103,16 @@ class VectorStoreService():
         ids = []
         for offset, doc in enumerate(documents):
             metadata = doc.metadata or {}
-            source_document_id = str(metadata.get("document_id", "unknown"))
+            source_document_id = (
+                metadata.get("document_id")
+                or metadata.get("id")
+                or metadata.get("uuid")
+                or metadata.get("file_unique_id")
+            )
             chunk_marker = metadata.get("chunk_index", start_index + offset)
+            if source_document_id is None:
+                content_hash = hashlib.sha256(doc.page_content.encode("utf-8")).hexdigest()[:16]
+                source_document_id = f"unknown:{content_hash}"
             stable_key = f"{self.collection_name}:{source_document_id}:{chunk_marker}"
             ids.append(str(uuid.uuid5(uuid.NAMESPACE_URL, stable_key)))
         return ids

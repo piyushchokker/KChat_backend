@@ -511,6 +511,7 @@ async def process_chunk(chunk, index, total, file_metadata):
         page_content=enhanced_content,
         metadata={
             "id": _safe_get_metadata_value(file_metadata, "id"),
+            "document_id": _safe_get_metadata_value(file_metadata, "id"),
             "title": _safe_get_metadata_value(file_metadata, "course"),
             "school": _safe_get_metadata_value(file_metadata, "school"),
             "file_url": _safe_get_metadata_value(file_metadata, "file_url"),
