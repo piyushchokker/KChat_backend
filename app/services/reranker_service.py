@@ -310,10 +310,11 @@ def _chunk_to_text(chunk: dict[str, Any]) -> str:
 
     parts: list[str] = []
 
-    metadata_fields = [
-        meta.get("raw_text"),
-        meta.get("table_html"),
-    ]
+    page_content = chunk.get("page_content")
+    if isinstance(page_content, str) and page_content.strip():
+        return page_content.strip()
+
+    metadata_fields = [meta.get("raw_text"), meta.get("table_html")]
 
 
     for value in metadata_fields :

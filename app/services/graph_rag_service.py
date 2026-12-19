@@ -332,6 +332,12 @@ async def retrieve_graph_chunks(query: str, *, top_k: int = 20,
         records = await result.data()
     chunks: list[dict[str, Any]] = []
     for index, record in enumerate(records):
+        text = record.get("text")
+        # Graph vector search can return OCR footer fragments that are indexed
+        # as chunks but contain no answerable document content. Treat these as
+        # no GraphRAG result so the caller can use Qdrant's full text search.
+        if not isinstance(text, str) or len(text.strip()) < 40:
+            continue
         metadata = {
             key: record.get(key) for key in (
                 "document_id", "title", "file_name", "storage_path", "page_number",
@@ -342,8 +348,8 @@ async def retrieve_graph_chunks(query: str, *, top_k: int = 20,
             continue
         chunks.append({
             "rank": index + 1, "score": float(record.get("score") or 0.0),
-            "page_content": record.get("text") or "", "metadata": metadata,
-            "payload": {"page_content": record.get("text") or "", "metadata": metadata},
+            "page_content": text, "metadata": metadata,
+            "payload": {"page_content": text, "metadata": metadata},
         })
     return chunks
 
