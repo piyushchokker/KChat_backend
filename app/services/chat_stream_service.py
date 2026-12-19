@@ -7,7 +7,6 @@ from app.services.generation_service import stream_text
 from app.services.session_store import SessionStore
 from app.utils.sse import sse_event
 from app.cache.semantic_cache import SemanticCache, check_semantic_cache
-from app.agents.cache_admission import is_generic_cache_query
 from app.agents.cache_admission_queue import enqueue_cache_admission_job
 from app.agents.prompts import get_agent_prompt, get_cached_agent_prompt_revision
 from app.agents import run_query_agent
@@ -230,18 +229,17 @@ async def stream_chat_response(
         try:
             cache_started = time.perf_counter()
             cache_result = None
-            if is_generic_cache_query(payload.query):
-                cache_result = await check_semantic_cache(
-                    semantic_cache=semantic_cache,
-                    query=payload.query,
-                    user_id=user_id,
-                    session_id=payload.session_id,
-                    filters={"prompt_revision": prompt_revision},
-                )
+            cache_result = await check_semantic_cache(
+                semantic_cache=semantic_cache,
+                query=payload.query,
+                user_id=user_id,
+                session_id=payload.session_id,
+                filters={"prompt_revision": prompt_revision},
+            )
             if observability:
                 observability.record("cache.semantic_lookup", started=cache_started,
                     status="ok", attributes_hit=bool(cache_result and cache_result.cache_hit),
-                    generic_query=is_generic_cache_query(payload.query))
+                    query_chars=len(payload.query))
         except Exception:
             logger.exception("Semantic cache lookup failed; continuing to query agent")
             if observability:

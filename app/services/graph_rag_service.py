@@ -289,7 +289,7 @@ async def retrieve_graph_chunks(query: str, *, top_k: int = 20,
 
     driver = get_neo4j_driver()
     scope_clause = (
-        "WHERE ((node.school_code = $school_code AND "
+        "WITH node, score WHERE ((node.school_code = $school_code AND "
         "(node.course_code = $course_code OR node.course_code IS NULL OR node.course_code = '')) "
         "OR ((node.school_code IS NULL OR node.school_code = '' OR node.school_code = '10') "
         "AND (node.course_code IS NULL OR node.course_code = ''))) "

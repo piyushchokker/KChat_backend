@@ -177,7 +177,7 @@ async def run_semantic_cache_worker(stop: Any) -> None:
                     logger.warning("Skipping semantic-cache job without row id")
                     continue
                 rows, _ = await repository.request("GET", "cached_quries", params={
-                    "select": "id,query,answer,created_by,session_id,model_name,source_type,metadata,is_vectorized",
+                    "select": "id,query,answer,is_vectorized",
                     "id": f"eq.{cached_query_id}", "limit": "1",
                 })
                 if not rows:
@@ -186,35 +186,14 @@ async def run_semantic_cache_worker(stop: Any) -> None:
                 row = rows[0]
                 if row.get("is_vectorized"):
                     continue
-                # Semantic cache lookup is scoped to an authenticated user. A
-                # nullable created_by must never turn a staff cache row into an
-                # unowned (potentially globally visible) vector.
-                created_by = row.get("created_by")
-                if not created_by:
-                    logger.warning("Skipping cached query without owner id=%s", cached_query_id)
-                    continue
                 query, answer = row.get("query"), row.get("answer")
-                if not isinstance(query, str) or not query.strip() or not isinstance(answer, str) or len(answer.strip()) < 30:
+                if not isinstance(query, str) or not query.strip() or not isinstance(answer, str) or not answer.strip():
                     logger.info("Skipping non-cacheable stored answer id=%s", cached_query_id)
-                    continue
-                from app.agents.cache_admission import run_cache_admission_agent
-                from app.agents.prompts import get_agent_prompt_revision
-                admission = await run_cache_admission_agent(query, answer)
-                if not admission["admitted"]:
-                    logger.info("Stored cached query denied by admission agent id=%s reason=%s",
-                                cached_query_id, admission["reason"])
                     continue
                 from app.api.dependencies import get_semantic_cache
                 normalized = get_semantic_cache()._normalize_query(query)
-                await get_semantic_cache().store(
-                    normalized, answer, user_id=str(created_by),
-                    session_id=str(row.get("session_id") or "") or None,
-                    extra_payload={"cached_query_id": cached_query_id,
-                                   "source": "supabase.cached_quries",
-                                   "model_name": row.get("model_name"),
-                                   "source_type": row.get("source_type"),
-                                   "route": "generic", "route_version": "2",
-                                   "prompt_revision": await get_agent_prompt_revision()},
+                await get_semantic_cache().store_curated(
+                    normalized, answer, cached_query_id=cached_query_id,
                 )
                 from datetime import datetime, timezone
                 await repository.request("PATCH", "cached_quries", params={

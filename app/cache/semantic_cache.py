@@ -119,6 +119,19 @@ class SemanticCache:
             field_schema=models.PayloadSchemaType.KEYWORD,
             wait=True,
         )
+        await client.create_payload_index(
+            collection_name=self.collection_name,
+            field_name="cache_scope",
+            field_schema=models.PayloadSchemaType.KEYWORD,
+            wait=True,
+        )
+        for field_name in ("source", "cached_query_id"):
+            await client.create_payload_index(
+                collection_name=self.collection_name,
+                field_name=field_name,
+                field_schema=models.PayloadSchemaType.KEYWORD,
+                wait=True,
+            )
 
     async def lookup(
         self,
@@ -164,9 +177,10 @@ class SemanticCache:
 
         query_vector = await embed_query(normalized_query)
 
-        # Cached answers can contain conversation-specific context. Keep lookups
-        # scoped to the authenticated user rather than sharing them across users.
-        qdrant_filter = self._build_filter(user_id=user_id, filters=filters)
+        # Generated answers remain private to their owner and prompt revision.
+        # Staff-curated cached_quries rows are explicitly marked global and are
+        # safe to reuse across students, including academic FAQ queries.
+        qdrant_filter = self._build_lookup_filter(user_id=user_id, filters=filters)
 
         client = get_qdrant_client()
 
@@ -326,6 +340,37 @@ class SemanticCache:
 
         return point_id
 
+    async def store_curated(
+        self, query: str, answer: str, *, cached_query_id: str,
+    ) -> str:
+        """Upsert a staff-curated FAQ as a shared semantic cache entry."""
+        normalized_query = self._normalize_query(query)
+        normalized_answer = (answer or "").strip()
+        if not normalized_query or not normalized_answer:
+            raise ValueError("Curated cache rows require a query and answer")
+        point_id = str(uuid.UUID(str(cached_query_id)))
+        await self.ensure_collection()
+        vector = await embed_query(normalized_query)
+        payload = {
+            "query": normalized_query,
+            "normalized_query": normalized_query,
+            "answer": normalized_answer,
+            "user_id": "",
+            "session_id": None,
+            "sources": [],
+            "created_at": int(time.time()),
+            "expires_at": None,
+            "cache_scope": "global",
+            "cached_query_id": str(cached_query_id),
+            "source": "supabase.cached_quries",
+        }
+        await get_qdrant_client().upsert(
+            collection_name=self.collection_name,
+            points=[models.PointStruct(id=point_id, vector=vector, payload=payload)],
+            wait=True,
+        )
+        return point_id
+
     async def invalidate_for_user(self, user_id: str) -> None:
         """
         Delete cache points for one user.
@@ -388,6 +433,27 @@ class SemanticCache:
             return None
 
         return models.Filter(must=must)
+
+    def _build_lookup_filter(
+        self,
+        *,
+        user_id: str,
+        filters: dict[str, Any] | None = None,
+    ) -> models.Filter:
+        user_conditions: list[models.Condition] = [
+            models.FieldCondition(key="user_id", match=models.MatchValue(value=user_id))
+        ]
+        for key, value in (filters or {}).items():
+            if value is not None:
+                user_conditions.append(
+                    models.FieldCondition(key=key, match=models.MatchValue(value=value))
+                )
+        return models.Filter(should=[
+            models.Filter(must=user_conditions),
+            models.Filter(must=[models.FieldCondition(
+                key="cache_scope", match=models.MatchValue(value="global")
+            )]),
+        ])
 
     def _is_expired(self, payload: dict[str, Any]) -> bool:
         expires_at = payload.get("expires_at")
