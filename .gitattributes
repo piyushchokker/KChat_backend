@@ -1,0 +1,2 @@
+# Keep experimental notebooks out of the backend's GitHub language breakdown.
+*.ipynb -linguist-detectable
