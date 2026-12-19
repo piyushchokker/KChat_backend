@@ -291,6 +291,11 @@ class DocumentIngestionProcessor:
             )
             logger.info("✅ document_id=%s stage=neo4j_graph_index status=complete chunks=%s elapsed_s=%.3f",
                         document_id, len(chunks), time.perf_counter() - graph_started)
+        else:
+            logger.warning(
+                "document_id=%s stage=neo4j_graph_index status=skipped reason=neo4j_disabled",
+                document_id,
+            )
         await self.repository.update_processing_status(document_id, "embedded")
         logger.info("✅ document_id=%s stage=file_job_status status=embedded", document_id)
         return len(points)

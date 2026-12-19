@@ -179,16 +179,24 @@ async def index_document_graph(
             "page_number": page_number, **doc,
         })
     async with driver.session(database=settings.neo4j_database) as session:
-        await session.run(
+        result = await session.run(
             "MERGE (d:KChatDocument {id: $id}) SET d += $props",
             id=document_id, props=doc,
         )
-        await session.run(
+        await result.consume()
+        result = await session.run(
             "UNWIND $rows AS row "
             "MATCH (d:KChatDocument {id: row.document_id}) "
             "MERGE (c:KChatChunk {id: row.id}) SET c += row "
             "MERGE (d)-[:HAS_CHUNK]->(c)", rows=chunk_rows,
         )
+        await result.consume()
+        result = await session.run(
+            "MATCH (c:KChatChunk) WHERE c.id IN $ids AND c.graph_indexed = true "
+            "RETURN c.id AS id",
+            ids=[row["id"] for row in chunk_rows],
+        )
+        completed_ids = {record["id"] async for record in result}
 
     semaphore = asyncio.Semaphore(4)
 
@@ -196,48 +204,76 @@ async def index_document_graph(
         async with semaphore:
             return await _extract_graph_facts(text)
 
-    extracted: list[dict[str, Any]] = []
-    for offset in range(0, len(chunks), 32):
-        batch = chunks[offset:offset + 32]
-        extracted.extend(await asyncio.gather(*(extract_limited(text) for text, _ in batch)))
-    entity_rows: list[dict[str, Any]] = []
-    relation_rows: list[dict[str, Any]] = []
-    for index, graph in enumerate(extracted):
-        chunk_id = chunk_rows[index]["id"]
-        for entity in graph["entities"]:
-            entity_rows.append({**entity, "chunk_id": chunk_id})
-        for relation in graph["relations"]:
-            relation_rows.append({
-                **relation, "chunk_id": chunk_id,
-                "id": hashlib.sha256(
-                    f"{chunk_id}:{relation['source_id']}:{relation['predicate']}:{relation['target_id']}".encode()
-                ).hexdigest(),
-            })
+    pending = [index for index, row in enumerate(chunk_rows) if row["id"] not in completed_ids]
+    total_entities = 0
+    total_relations = 0
+    logger.info("GraphRAG indexing document_id=%s chunks=%s pending=%s",
+                document_id, len(chunk_rows), len(pending))
+    for offset in range(0, len(pending), 32):
+        indices = pending[offset:offset + 32]
+        extracted = await asyncio.gather(*(extract_limited(chunks[index][0]) for index in indices))
+        entity_rows: list[dict[str, Any]] = []
+        relation_rows: list[dict[str, Any]] = []
+        for index, graph in zip(indices, extracted, strict=True):
+            chunk_id = chunk_rows[index]["id"]
+            for entity in graph["entities"]:
+                entity_rows.append({**entity, "chunk_id": chunk_id})
+            for relation in graph["relations"]:
+                relation_rows.append({
+                    **relation, "chunk_id": chunk_id,
+                    "id": hashlib.sha256(
+                        f"{chunk_id}:{relation['source_id']}:{relation['predicate']}:{relation['target_id']}".encode()
+                    ).hexdigest(),
+                })
+        async with driver.session(database=settings.neo4j_database) as session:
+            async with await session.begin_transaction() as transaction:
+                if entity_rows:
+                    result = await transaction.run(
+                        "UNWIND $rows AS row "
+                        "MATCH (c:KChatChunk {id: row.chunk_id}) "
+                        "MERGE (e:KChatEntity {id: row.id}) "
+                        "SET e.name = row.name, e.kind = row.type "
+                        "MERGE (c)-[:MENTIONS]->(e)", rows=entity_rows,
+                    )
+                    await result.consume()
+                if relation_rows:
+                    result = await transaction.run(
+                        "UNWIND $rows AS row "
+                        "MATCH (s:KChatEntity {id: row.source_id}) "
+                        "MATCH (t:KChatEntity {id: row.target_id}) "
+                        "MATCH (c:KChatChunk {id: row.chunk_id}) "
+                        "MERGE (f:KChatFact {id: row.id}) "
+                        "SET f.predicate = row.predicate, f.evidence = row.evidence "
+                        "MERGE (s)-[:SUBJECT_OF]->(f) "
+                        "MERGE (f)-[:OBJECT_ENTITY]->(t) "
+                        "MERGE (c)-[:SUPPORTS]->(f)", rows=relation_rows,
+                    )
+                    await result.consume()
+                result = await transaction.run(
+                    "MATCH (c:KChatChunk) WHERE c.id IN $ids SET c.graph_indexed = true",
+                    ids=[chunk_rows[index]["id"] for index in indices],
+                )
+                await result.consume()
+                await transaction.commit()
+        total_entities += len(entity_rows)
+        total_relations += len(relation_rows)
+        logger.info("GraphRAG batch complete document_id=%s completed=%s/%s entities=%s relations=%s",
+                    document_id, min(offset + len(indices), len(pending)), len(pending),
+                    len(entity_rows), len(relation_rows))
 
     async with driver.session(database=settings.neo4j_database) as session:
-        if entity_rows:
-            await session.run(
-                "UNWIND $rows AS row "
-                "MATCH (c:KChatChunk {id: row.chunk_id}) "
-                "MERGE (e:KChatEntity {id: row.id}) "
-                "SET e.name = row.name, e.kind = row.type "
-                "MERGE (c)-[:MENTIONS]->(e)", rows=entity_rows,
-            )
-        if relation_rows:
-            await session.run(
-                "UNWIND $rows AS row "
-                "MATCH (s:KChatEntity {id: row.source_id}) "
-                "MATCH (t:KChatEntity {id: row.target_id}) "
-                "MATCH (c:KChatChunk {id: row.chunk_id}) "
-                "MERGE (f:KChatFact {id: row.id}) "
-                "SET f.predicate = row.predicate, f.evidence = row.evidence "
-                "MERGE (s)-[:SUBJECT_OF]->(f) "
-                "MERGE (f)-[:OBJECT_ENTITY]->(t) "
-                "MERGE (c)-[:SUPPORTS]->(f)", rows=relation_rows,
-            )
-    logger.info("GraphRAG indexed document_id=%s chunks=%s entities=%s relations=%s",
-                document_id, len(chunk_rows), len(entity_rows), len(relation_rows))
-    return len(chunk_rows)
+        result = await session.run(
+            "MATCH (c:KChatChunk) WHERE c.id IN $ids AND c.graph_indexed = true "
+            "RETURN count(c) AS completed",
+            ids=[row["id"] for row in chunk_rows],
+        )
+        record = await result.single()
+        completed = int(record["completed"] if record else 0)
+    if completed != len(chunk_rows):
+        raise RuntimeError(f"GraphRAG indexing incomplete for {document_id}: {completed}/{len(chunk_rows)} chunks")
+    logger.info("GraphRAG indexed document_id=%s chunks=%s new_entities=%s new_relations=%s",
+                document_id, completed, total_entities, total_relations)
+    return completed
 
 
 async def retrieve_graph_chunks(query: str, *, top_k: int = 20) -> list[dict[str, Any]]:
