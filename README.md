@@ -4,17 +4,93 @@
 
 [Frontend guide](../../frontend/KChat/README.md) · [Environment template](.env.example) · [Dockerfile](Dockerfile)
 
-## The stack
+## Architecture
+
+The answer path starts with the user's query. The cache decision happens before Jev routing or answer generation; a hit returns the stored answer without either call. The document ingestion path below supplies the searchable chunks used by RAG.
+
+```mermaid
+flowchart TD
+  U([User sends a query]) --> N[Next.js /api/chat<br/>Supabase session, app access, conversation checks]
+  N --> A[FastAPI POST /chat<br/>JWT, app role, rate limit, session ownership]
+  A -.-> AUTH[(Supabase Auth + users)]
+  A -.-> REDIS[(Redis<br/>JWKS cache, sessions, history, rate limits)]
+  A --> S[Start SSE response<br/>record query in session history]
+  S --> G{Safe generic query?}
+
+  subgraph CACHE[Answer cache: checked before the query agent]
+    direction TB
+    G -- Yes --> L1{L1: short-lived<br/>in-process exact hit?}
+    L1 -- No --> E1[Embed query with OpenAI]
+    E1 --> L2{L2: Qdrant semantic cache<br/>user + prompt revision filter<br/>similarity + expiry checks}
+    L1 -- Hit --> HIT[Return cached answer]
+    L2 -- Hit --> HIT
+  end
+
+  G -- No: context or university specific --> ROUTER
+  L2 -- Miss --> ROUTER
+  ROUTER[Jev query router<br/>OpenAI fallback if unavailable or uncertain] --> CHOICE{Search university documents?}
+  CHOICE -- No --> GENERAL[General answer prompt + history]
+
+  subgraph RAG[University RAG branch]
+    direction TB
+    CHOICE -- Yes --> RQ[Build retrieval query]
+    RQ --> RE[Embed retrieval query with OpenAI]
+    RE --> SEARCH[Qdrant university documents<br/>dense search or optional hybrid dense + sparse / RRF]
+    SEARCH --> RERANK[Optional Voyage rerank<br/>otherwise use retrieval order]
+    RERANK --> CONTEXT[Top chunks + source metadata<br/>RAG prompt + conversation history]
+  end
+
+  GENERAL --> GEN[OpenAI answer generation]
+  CONTEXT --> GEN
+  GEN --> TOKENS[Stream token deltas over SSE]
+  TOKENS -. after generation .-> QUEUE[Redis cache admission queue]
+  HIT --> RESULT[Answer + sources + done event]
+  TOKENS --> RESULT
+  RESULT --> N2[Next.js forwards stream<br/>and persists conversation]
+  N2 --> UI([User sees answer and source links])
+  QUEUE -. background .-> ADMIT[Cache Admission Agent<br/>precheck + Jev decision]
+  ADMIT -. approved .-> STORE[Embed query + store answer<br/>in Qdrant semantic cache]
+  ADMIT -. rejected or uncertain .-> SKIP[No cache write]
+  PROMPTS[(Supabase agent prompts<br/>cached in backend)] -.-> ROUTER
+  PROMPTS -.-> GEN
+  PROMPTS -.-> ADMIT
+
+  classDef entry fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef decision fill:#fef3c7,stroke:#d97706,color:#0f172a
+  classDef storage fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef output fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  class U,N,A,S entry
+  class G,L1,L2,CHOICE decision
+  class AUTH,REDIS,SEARCH,QUEUE,STORE,PROMPTS storage
+  class HIT,RESULT,N2,UI output
+```
+
+**Cache boundaries:** L1 remembers recent exact hits for one process; L2 is the durable, user-scoped semantic answer cache. The prompt revision prevents answers from an older prompt configuration from matching. University-specific and context-dependent queries skip both answer-cache lookups. Redis stores session state and queues, but is not a third answer-cache tier.
+
+### How documents reach RAG
 
 ```mermaid
 flowchart LR
-  Browser --> Next[Next.js /api]
-  Next --> API[FastAPI]
-  API --> DB[Supabase Auth, DB, Storage]
-  API --> Redis[Redis sessions and queues]
-  API --> Qdrant[Qdrant vectors and cache]
-  API --> AI[OpenAI and Jev]
+  UP([Registrar or admin uploads]) --> DOC[Authenticated document API<br/>validate file and metadata]
+  DOC --> STORAGE[(Supabase Storage<br/>original file)]
+  DOC --> ROW[(Supabase documents row<br/>processing status)]
+  DOC --> Q[Redis ingestion queue]
+  Q --> WORKER[Document worker]
+  STORAGE --> WORKER
+  WORKER --> EXTRACT[Download + extract text<br/>optional Unstructured fallback]
+  EXTRACT --> CHUNK[Split into chunks<br/>retain page and document metadata]
+  CHUNK --> EMBED[Batch OpenAI embeddings]
+  EMBED --> INDEX[(Qdrant university<br/>document vectors)]
+  WORKER -. update status .-> ROW
+  INDEX -. searched by .-> RAGQUERY[University RAG branch above]
+
+  classDef storage fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  class STORAGE,ROW,Q,INDEX storage
 ```
+
+Dashed arrows mark supporting state or asynchronous work. The backend emits `status`, `delta`, and `done` SSE events; source links come from retrieved document metadata. Cache admission runs after generation and does not delay a cache hit.
+
+### Components
 
 | Service | Role |
 | --- | --- |
