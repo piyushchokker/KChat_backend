@@ -212,9 +212,9 @@ class DocumentIngestionProcessor:
         logger.info("✅ document_id=%s stage=embedding status=complete vectors=%s elapsed_s=%.3f",
                     document_id, len(vectors), time.perf_counter() - embedding_started)
 
-        collection = settings.qdrant_rag_collection_name
+        collection = settings.qdrant_collection_name
         if not collection:
-            raise RuntimeError("QDRANT_RAG_COLLECTION_NAME is not configured")
+            raise RuntimeError("QDRANT_COLLECTION_NAME is not configured")
         qdrant = get_qdrant_client()
         stage_started = time.perf_counter()
         await ensure_rag_collection(qdrant)

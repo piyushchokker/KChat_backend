@@ -617,7 +617,7 @@ async def delete_document(document_id: str, auth: dict[str, Any] = Depends(verif
         if not rows:
             raise HTTPException(404, "Document not found")
         storage_path = rows[0].get("storage_path")
-        collection = settings.qdrant_rag_collection_name
+        collection = settings.qdrant_collection_name
         if collection:
             from qdrant_client.http import models
             from app.services.qdrant_service import ensure_rag_document_id_index, get_qdrant_client

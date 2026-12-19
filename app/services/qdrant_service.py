@@ -22,9 +22,9 @@ async def ensure_rag_collection(client: AsyncQdrantClient | None = None) -> None
     Existing collections are left untouched. This restores the legacy backend's
     create-if-missing behavior while keeping the semantic cache collection separate.
     """
-    collection_name = settings.qdrant_rag_collection_name
+    collection_name = settings.qdrant_collection_name
     if not collection_name:
-        raise RuntimeError("QDRANT_RAG_COLLECTION_NAME is not configured")
+        raise RuntimeError("QDRANT_COLLECTION_NAME is not configured")
 
     qdrant = client or get_qdrant_client()
     if not await qdrant.collection_exists(collection_name):
@@ -56,9 +56,9 @@ async def ensure_rag_collection(client: AsyncQdrantClient | None = None) -> None
 
 async def ensure_rag_document_id_index(client: AsyncQdrantClient | None = None) -> None:
     """Ensure exact-match filtering by our nested document ID is supported."""
-    collection_name = settings.qdrant_rag_collection_name
+    collection_name = settings.qdrant_collection_name
     if not collection_name:
-        raise RuntimeError("QDRANT_RAG_COLLECTION_NAME is not configured")
+        raise RuntimeError("QDRANT_COLLECTION_NAME is not configured")
 
     qdrant = client or get_qdrant_client()
     info = await qdrant.get_collection(collection_name)

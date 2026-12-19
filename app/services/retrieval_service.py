@@ -91,15 +91,15 @@ async def retrieve_top_chunks(
     top_k: int | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Retrieve top chunks from the RAG collection (defaults to `my-collection` via env).
+    Retrieve top chunks from the collection configured by `QDRANT_COLLECTION_NAME`.
 
     Returns list of:
       { "score": float, "page_content": str, "metadata": dict, "payload": dict }
     """
-    collection_name = settings.qdrant_rag_collection_name
+    collection_name = settings.qdrant_collection_name
     if not collection_name:
         raise RuntimeError(
-            "Qdrant RAG collection name missing. Set QDRANT_COLLECTION_NAME or QDRANT_RAG_COLLECTION_NAME."
+            "Qdrant collection name missing. Set QDRANT_COLLECTION_NAME."
         )
 
     normalized_query = " ".join((query or "").strip().split())

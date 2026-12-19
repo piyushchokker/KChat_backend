@@ -49,12 +49,12 @@ async def _check_app_database() -> None:
 async def _check_qdrant() -> None:
     from app.services.qdrant_service import ensure_rag_collection, get_qdrant_client
 
-    if not settings.qdrant_rag_collection_name:
-        raise RuntimeError("QDRANT_RAG_COLLECTION_NAME is not configured")
+    if not settings.qdrant_collection_name:
+        raise RuntimeError("QDRANT_COLLECTION_NAME is not configured")
     client = get_qdrant_client()
     await client.get_collections()
     await ensure_rag_collection(client)
-    await client.get_collection(settings.qdrant_rag_collection_name)
+    await client.get_collection(settings.qdrant_collection_name)
     if settings.semantic_cache_enabled:
         from app.api.dependencies import get_semantic_cache
 
@@ -249,11 +249,11 @@ async def run_startup_checks(checks: dict[str, Check] | None = None, *,
 async def _check_qdrant_read_only() -> None:
     from app.services.qdrant_service import get_qdrant_client
 
-    if not settings.qdrant_rag_collection_name:
-        raise RuntimeError("QDRANT_RAG_COLLECTION_NAME is not configured")
+    if not settings.qdrant_collection_name:
+        raise RuntimeError("QDRANT_COLLECTION_NAME is not configured")
     client = get_qdrant_client()
     await client.get_collections()
-    await client.get_collection(settings.qdrant_rag_collection_name)
+    await client.get_collection(settings.qdrant_collection_name)
     if settings.semantic_cache_enabled and not await client.collection_exists(settings.qdrant_cache_collection_name):
         raise RuntimeError("Semantic cache collection is missing")
 

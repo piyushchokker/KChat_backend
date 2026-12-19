@@ -103,7 +103,7 @@ async def delete_document(request: Request):
         document_id = record.get("id") or record.get("file_id") or record.get("uuid")
         if not document_id:
             raise HTTPException(400, "Missing document id")
-        collection = settings.qdrant_rag_collection_name
+        collection = settings.qdrant_collection_name
         if not collection:
             raise HTTPException(503, "RAG collection is not configured")
         qdrant = get_qdrant_client()

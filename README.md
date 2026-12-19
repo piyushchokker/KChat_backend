@@ -141,11 +141,13 @@ Start from [`.env.example`](.env.example). Keep the completed `.env` local.
 | `DATABASE_PROVIDER` | `supabase` for the standard setup; `auto` also detects Supabase |
 | `OPENAI_API_KEY` | Key for embeddings and generated answers |
 | `QDRANT_URL`, `QDRANT_API_KEY` | Qdrant endpoint and key if required |
+| `QDRANT_COLLECTION_NAME` | Exact university-document collection used by retrieval and ingestion |
+| `QDRANT_CACHE_COLLECTION_NAME` | Semantic answer-cache collection |
 | `REDIS_URL` | Redis connection URL; required for production sessions and workers |
 | `OPENROUTER_API_KEY` | Jev key with the default `JEV_PROVIDER=openrouter` |
 | `CORS_ORIGINS` | Comma-separated browser origins if browsers call FastAPI across origins |
 
-The template names the Qdrant collections `university_documents` and `semantic_cache`. The default `text-embedding-3-large` model uses `EMBEDDING_VECTOR_SIZE=3072`. `VOYAGE_API_KEY` and `UNSTRUCTURED_API_KEY` enable optional integrations.
+The template names the Qdrant collections `university_documents` (`QDRANT_COLLECTION_NAME`) and `semantic_cache` (`QDRANT_CACHE_COLLECTION_NAME`). The backend reads only `QDRANT_COLLECTION_NAME` for document retrieval and ingestion. It creates the named collection if it is missing. The default `text-embedding-3-large` model uses `EMBEDDING_VECTOR_SIZE=3072`. `VOYAGE_API_KEY` and `UNSTRUCTURED_API_KEY` enable optional integrations.
 
 For direct TypeSafe access, set `JEV_PROVIDER=typesafe`, `TYPESAFE_API_KEY`, and `JEV_MODEL=jev-latest`. With OpenRouter, use `JEV_MODEL=~typesafe/jev-latest`. `JEV_CONFIDENCE_THRESHOLD` governs both Jev routing and cache admission. Provider keys belong on the backend only.
 

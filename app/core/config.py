@@ -38,10 +38,7 @@ class Settings(BaseSettings):
     # Qdrant
     qdrant_url: str | None = None
     qdrant_api_key: str | None = None
-    qdrant_rag_collection_name: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("QDRANT_RAG_COLLECTION_NAME", "QDRANT_COLLECTION_NAME", "QDRANT_COLLECTION"),
-    )
+    qdrant_collection_name: str | None = Field(default=None, validation_alias=AliasChoices("QDRANT_COLLECTION_NAME"))
     qdrant_cache_collection_name: str = "my-cache-collection"
     retrieval_top_k: int = 5
 
