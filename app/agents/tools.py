@@ -1,0 +1,40 @@
+"""Tools available to the query routing agent."""
+
+import json
+import logging
+from typing import Any
+
+from langchain_core.tools import tool
+
+from app.services.reranker_service import rerank_chunks
+from app.services.retrieval_service import retrieve_top_chunks
+
+logger = logging.getLogger(__name__)
+
+
+@tool("search_university_documents", description="Search university documents for verified information relevant to a query.")
+async def rag_retrieval(search_query: str) -> str:
+    """Retrieve and rerank university document chunks for a search query."""
+    try:
+        candidates = await retrieve_top_chunks(search_query, top_k=25)
+        reranked = await rerank_chunks(search_query, candidates, top_k=5)
+        return json.dumps({"chunks": reranked}, ensure_ascii=False, default=str)
+    except Exception as error:
+        logger.exception("RAG retrieval tool failed")
+        return json.dumps({"chunks": [], "error": str(error)}, ensure_ascii=False)
+
+
+def parse_tool_result(result: Any) -> tuple[list[dict[str, Any]], str | None]:
+    """Normalize the structured JSON result returned by the LangChain tool."""
+    if not isinstance(result, str):
+        return [], "RAG retrieval tool returned an invalid result"
+    try:
+        payload = json.loads(result)
+    except json.JSONDecodeError:
+        return [], "RAG retrieval tool returned invalid JSON"
+    if not isinstance(payload, dict):
+        return [], "RAG retrieval tool returned an invalid payload"
+    chunks = payload.get("chunks")
+    error = payload.get("error")
+    normalized_chunks = [chunk for chunk in chunks if isinstance(chunk, dict)] if isinstance(chunks, list) else []
+    return normalized_chunks, error if isinstance(error, str) else None

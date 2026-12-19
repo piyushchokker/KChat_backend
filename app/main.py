@@ -1,154 +1,168 @@
 import logging
-import os
-import sys
-import subprocess
-from pathlib import Path
-import json
+import asyncio
 
-import psutil
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Response
+from fastapi.responses import JSONResponse
+
 from app.api.routes import router
-from app.core.resources import aclose_http_client, aclose_redis
+from app.api.dependencies import get_session_store
+from app.core.config import settings
+from app.services.reranker_service import preload_reranker
+from app.services.auth_service import close_jwks_cache
+from app.documents.repository import close_repository_clients
+from app.agents.prompts import get_agent_prompt_revision
+from app.observability import ObservabilityMiddleware
+from app.core.startup_checks import run_core_dependency_checks, run_startup_checks
+from app.core.database_bootstrap import initialize_datastores
+from app.documents.worker import run_document_worker
+from app.documents.legacy_webhooks import run_semantic_cache_worker
+from app.agents.cache_admission_worker import run_cache_admission_worker
+from app.services.rate_limit import close_rate_limiter
 
 
-# Ensure INFO logs from our route handlers show up when running via uvicorn.
-# Uvicorn config can vary; this provides a sane default for local/dev.
-if not logging.getLogger().handlers:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    )
+_is_production = settings.app_env.strip().lower() in {"prod", "production"}
+app = FastAPI(
+    title="RAG Retrieval Backend",
+    description="Backend for document upload, retrieval, chat, and fallback tickets.",
+    version="1.0.0",
+    docs_url=None if _is_production else "/docs",
+    redoc_url=None if _is_production else "/redoc",
+    openapi_url=None if _is_production else "/openapi.json",
+)
 
-app = FastAPI(title="RAG Backend")
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("uvicorn")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    return Response(status_code=204)
+
+_cors_origins = [origin.strip().rstrip("/") for origin in settings.cors_origins.split(",") if origin.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+)
+app.add_middleware(ObservabilityMiddleware)
 
 app.include_router(router)
 
 
-def _workers_lock_path() -> Path:
-    # Use a writable path (C:\tmp is a writable root in this environment).
-    return Path(os.getenv("WORKERS_LOCK_PATH", r"C:\tmp\backend_workers.lock"))
+@app.get("/")
+def root():
+    return {
+        "status": "ok",
+        "message": "RAG Retrieval Backend is running",
+    }
 
 
-def _try_acquire_workers_lock() -> bool:
-    """
-    Prevent spawning duplicate workers, especially under uvicorn --reload.
-    Best-effort lock file. If it exists, we verify recorded worker PIDs are alive.
-    """
-    lock_path = _workers_lock_path()
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # If lock exists, verify workers are still alive; otherwise clear stale lock.
-    if lock_path.exists():
-        try:
-            raw = lock_path.read_text(encoding="utf-8").strip()
-            data = json.loads(raw) if raw else {}
-            worker_pids = data.get("worker_pids") if isinstance(data, dict) else None
-            if isinstance(worker_pids, list) and worker_pids:
-                alive = [psutil.pid_exists(int(pid)) for pid in worker_pids if str(pid).isdigit()]
-                if alive and all(alive):
-                    return False
-        except Exception:
-            # If we can't parse/verify, treat as stale and try to overwrite.
-            pass
-        try:
-            lock_path.unlink(missing_ok=True)
-        except Exception:
-            logging.getLogger(__name__).exception("Failed to remove stale workers lock; not starting workers")
-            return False
-
-    try:
-        payload = {
-            "server_pid": os.getpid(),
-            "worker_pids": [],
-        }
-        lock_path.open("x", encoding="utf-8").write(json.dumps(payload))
-        return True
-    except FileExistsError:
-        return False
-    except Exception:
-        logging.getLogger(__name__).exception("Failed to create workers lock file; not starting workers")
-        return False
+@app.get("/health/live")
+def liveness_check():
+    return {"status": "alive"}
 
 
-def _release_workers_lock() -> None:
-    try:
-        _workers_lock_path().unlink(missing_ok=True)
-    except Exception:
-        logging.getLogger(__name__).exception("Failed to remove workers lock file")
+@app.get("/health")
+@app.get("/health/ready")
+def health_check(request: Request):
+    report = getattr(request.app.state, "startup_health", {"status": "starting"})
+    status_code = 503 if report.get("status") == "degraded" else 200
+    return JSONResponse(status_code=status_code, content=report)
 
 
-def _spawn_worker(module: str) -> subprocess.Popen:
-    # Use the same interpreter uvicorn is running under (venv-safe).
-    return subprocess.Popen([sys.executable, "-m", module])
+@app.get("/health/deps")
+async def dependency_health_check():
+    # Preserve the old API. These probes check only infrastructure, not billable LLMs.
+    return await run_core_dependency_checks()
 
 
 @app.on_event("startup")
-async def _startup_background_workers():
-    """
-    Start worker processes when you run uvicorn.
-
-    Note: under `uvicorn --reload`, this will run multiple times; the lock file prevents
-    duplicate worker spawning and will auto-heal if the lock becomes stale.
-    """
-    logger = logging.getLogger(__name__)
-    if not _try_acquire_workers_lock():
-        logger.info("Workers lock present; skipping auto-start of background workers")
-        return
-
-    procs: list[subprocess.Popen] = []
+async def _startup_preload_models() -> None:
+    # Provision schemas before health checks and workers can access the stores.
+    # A failed initialization must stop startup in every environment so the
+    # server never advertises readiness against an incomplete database.
+    app.state.datastore_initialization = await initialize_datastores()
+    await get_agent_prompt_revision()
     try:
-        logger.info("Auto-starting background workers")
-        procs.append(_spawn_worker("app.services.rag"))
-        procs.append(_spawn_worker("app.workers.semantic_cache_worker"))
-        app.state.worker_procs = procs
+        logger.info(
+            "Startup: preload_models_on_startup=%s timeout=%ss",
+            settings.preload_models_on_startup,
+            settings.preload_models_timeout_seconds,
+        )
 
-        # Persist worker PIDs in the lock so we can verify liveness on reload/restart.
-        try:
-            lock_path = _workers_lock_path()
-            data = {"server_pid": os.getpid(), "worker_pids": [p.pid for p in procs if p.pid]}
-            lock_path.write_text(json.dumps(data), encoding="utf-8")
-        except Exception:
-            logger.exception("Failed to update workers lock metadata")
+        if not settings.preload_models_on_startup:
+            logger.info("Startup: model preload disabled; skipping.")
+        else:
+            logger.info("Startup: preloading reranker...")
+            ok = await preload_reranker(timeout_seconds=float(settings.preload_models_timeout_seconds))
+            logger.info("Startup: reranker preload ok=%s", ok)
 
-        logger.info("Background workers started count=%s", len(procs))
+            if settings.preload_models_strict and not ok:
+                raise RuntimeError("Startup failed: reranker preload did not complete successfully.")
+
+        if settings.startup_health_checks:
+            app.state.startup_health = await run_startup_checks()
+            is_production = settings.app_env.strip().lower() in {"prod", "production"}
+            if (settings.startup_health_strict or is_production) and app.state.startup_health["status"] != "healthy":
+                raise RuntimeError("Startup dependency checks failed (STARTUP_HEALTH_STRICT=true).")
+        else:
+            logger.info("Startup dependency checks disabled (STARTUP_HEALTH_CHECKS=false).")
+            app.state.startup_health = {"status": "unchecked", "healthy": 0, "total": 0, "services": {}}
+
+        if settings.app_env.strip().lower() in {"prod", "production"}:
+            # Chat session state must be shared across workers and survive restarts.
+            get_session_store()
+
+        if settings.document_worker_enabled and settings.redis_url:
+            app.state.document_worker_stop = asyncio.Event()
+            app.state.document_worker_task = asyncio.create_task(
+                run_document_worker(app.state.document_worker_stop),
+                name="document-ingestion-worker",
+            )
+        elif settings.document_worker_enabled:
+            logger.error("Document ingestion worker not started: REDIS_URL is not configured")
+
+        if settings.semantic_cache_worker_enabled and settings.redis_url:
+            app.state.semantic_cache_worker_stop = asyncio.Event()
+            app.state.semantic_cache_worker_task = asyncio.create_task(
+                run_semantic_cache_worker(app.state.semantic_cache_worker_stop),
+                name="cached-query-vectorization-worker",
+            )
+        elif settings.semantic_cache_worker_enabled:
+            logger.error("Semantic cache worker not started: REDIS_URL is not configured")
+
+        if settings.cache_admission_worker_enabled and settings.redis_url:
+            app.state.cache_admission_worker_stop = asyncio.Event()
+            app.state.cache_admission_worker_task = asyncio.create_task(
+                run_cache_admission_worker(app.state.cache_admission_worker_stop),
+                name="cache-admission-worker",
+            )
+        elif settings.cache_admission_worker_enabled:
+            logger.error("Cache admission worker not started: REDIS_URL is not configured")
     except Exception:
-        logger.exception("Failed to start background workers")
-        # Cleanup any partial starts
-        for p in procs:
-            try:
-                p.terminate()
-            except Exception:
-                pass
-        _release_workers_lock()
+        logger.exception("Startup: model preload failed unexpectedly.")
+        if settings.preload_models_strict or settings.app_env.strip().lower() in {"prod", "production"}:
+            raise
 
 
 @app.on_event("shutdown")
-async def _shutdown_background_workers():
-    logger = logging.getLogger(__name__)
-    procs = getattr(app.state, "worker_procs", None)
-    if not procs:
-        _release_workers_lock()
-        return
-    for p in procs:
+async def _shutdown_document_worker() -> None:
+    for name in ("document_worker", "semantic_cache_worker", "cache_admission_worker"):
+        task = getattr(app.state, f"{name}_task", None)
+        stop_event = getattr(app.state, f"{name}_stop", None)
+        if task is None:
+            continue
+        if stop_event is not None:
+            stop_event.set()
+        task.cancel()
         try:
-            p.terminate()
-        except Exception:
+            await task
+        except asyncio.CancelledError:
             pass
-    _release_workers_lock()
-    logger.info("Background workers terminated")
-
-
-@app.on_event("shutdown")
-async def _shutdown_shared_clients():
-    """
-    Best-effort shutdown hooks for shared network clients.
-    """
-    logger = logging.getLogger(__name__)
-    try:
-        await aclose_http_client()
-    except Exception:
-        logger.exception("Failed to close http client")
-    try:
-        await aclose_redis()
-    except Exception:
-        logger.exception("Failed to close redis client")
+    await close_rate_limiter()
+    await close_jwks_cache()
+    await close_repository_clients()

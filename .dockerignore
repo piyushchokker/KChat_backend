@@ -1,65 +1,13 @@
-# Git
-.git
-.gitignore
-
-# Python cache
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-
-# Virtual environments
-venv/
-.venv/
-env/
-
-# Jupyter / notebooks
-.ipynb_checkpoints/
-*.ipynb
-
-# Logs
-*.log
-
-# OS files
-.DS_Store
-Thumbs.db
-
-# Environment variables
 .env
 .env.*
-
-# Build artifacts
-dist/
-build/
-*.egg-info/
-
-# Node (if frontend exists)
-node_modules/
-
-# Testing
-tests/
-coverage/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.git/
 .pytest_cache/
-
-# Docker
-Dockerfile
-docker-compose.yml
-
-# IDE files
-.vscode/
-.idea/
-
-# Temporary files
-*.tmp
-*.swp
-
-# Local project artifacts
-output.json
-output/
-project structure.txt
-app/uploads/
-uploads/
-
-# Local tooling caches
 .mypy_cache/
 .ruff_cache/
+tests/
+scripts/
+outputs/
