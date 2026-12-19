@@ -7,6 +7,7 @@ from typing import Any
 from qdrant_client.http import models
 
 from app.core.config import settings
+from app.services.document_scope import allows_document, qdrant_document_filter
 from app.services.embedding_service import embed_query
 from app.services.qdrant_service import ensure_rag_collection, get_qdrant_client
 from app.observability import current_context
@@ -89,6 +90,8 @@ async def retrieve_top_chunks(
     query: str,
     *,
     top_k: int | None = None,
+    school_code: str | None = None,
+    course_code: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     Retrieve top chunks from the collection configured by `QDRANT_COLLECTION_NAME`.
@@ -107,6 +110,7 @@ async def retrieve_top_chunks(
         return []
 
     limit = int(top_k or settings.retrieval_top_k or 5)
+    scope_filter = qdrant_document_filter(school_code, course_code) if school_code and course_code else None
     client = get_qdrant_client()
     await ensure_rag_collection(client)
     query_vector = await embed_query(normalized_query)
@@ -141,15 +145,18 @@ async def retrieve_top_chunks(
                     query=sparse_query,
                     using=sparse_vector_name,
                     limit=prefetch_k,
+                    filter=scope_filter,
                 ),
                 models.Prefetch(
                     query=query_vector,
                     using=dense_vector_name or settings.qdrant_dense_vector_name,
                     limit=prefetch_k,
+                    filter=scope_filter,
                 ),
             ],
             query=models.FusionQuery(fusion=models.Fusion.RRF),
             limit=limit,
+            query_filter=scope_filter,
             with_payload=True,
             with_vectors=False,
         )
@@ -163,6 +170,7 @@ async def retrieve_top_chunks(
                 query=query_vector,
                 using=vector_name,
                 limit=limit,
+                query_filter=scope_filter,
                 with_payload=True,
                 with_vectors=False,
             )
@@ -175,6 +183,7 @@ async def retrieve_top_chunks(
                 collection_name=collection_name,
                 query=query_vector,
                 limit=limit,
+                query_filter=scope_filter,
                 with_payload=True,
                 with_vectors=False,
             )
@@ -187,6 +196,8 @@ async def retrieve_top_chunks(
         text_len = len(text or "")
         score = float(point.score or 0.0)
         metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        if scope_filter is not None and not allows_document(metadata, school_code, course_code):
+            continue
 
         chunks.append(
             {

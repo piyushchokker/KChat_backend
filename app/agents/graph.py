@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 class QueryAgentState(TypedDict, total=False):
     query: str
     history: str
+    school_code: str
+    course_code: str
     retrieval_requested: bool
     search_query: str
     decision_reason: str
@@ -358,7 +360,9 @@ async def _route_query(state: QueryAgentState) -> dict[str, Any]:
 
 async def _run_retrieval_tool(state: QueryAgentState) -> dict[str, Any]:
     started = time.perf_counter()
-    result = await rag_retrieval.ainvoke({"search_query": state.get("search_query", state["query"])})
+    result = await rag_retrieval.ainvoke({"search_query": state.get("search_query", state["query"]),
+                                         "school_code": state.get("school_code"),
+                                         "course_code": state.get("course_code")})
     chunks, error = parse_tool_result(result)
     recorder = state.get("observability")
     if recorder:
@@ -388,7 +392,10 @@ def _build_query_graph():
 
 
 async def run_query_agent(query: str, history: str = "", *,
+                          school_code: str | None = None, course_code: str | None = None,
                           observability: ObservabilityContext | None = None) -> QueryAgentState:
     """Run the routing graph and only invoke RAG on the retrieval branch."""
     return await _build_query_graph().ainvoke({"query": query, "history": history,
+                                                "school_code": school_code,
+                                                "course_code": course_code,
                                                 "observability": observability})

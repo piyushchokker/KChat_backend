@@ -44,6 +44,11 @@ class DocumentActor:
     id: str
     role: str
     is_allowed: bool
+    name: str | None = None
+    email: str | None = None
+    roll_number: str | None = None
+    school_code: str | None = None
+    course_code: str | None = None
 
     @property
     def can_manage_documents(self) -> bool:
@@ -238,14 +243,18 @@ class SupabaseDocumentRepository:
 
     async def current_actor(self, auth_id: str) -> DocumentActor:
         rows, _ = await self.request("GET", "users", params={
-            "select": "id,auth_id,role,is_allowed", "auth_id": f"eq.{auth_id}", "limit": "1",
+            "select": "id,auth_id,role,is_allowed,name,email,roll_number,school_code,course_code",
+            "auth_id": f"eq.{auth_id}", "limit": "1",
         })
         if not rows:
             raise DocumentRepositoryError("User not found", status_code=404)
         row = rows[0]
         # Authorization must fail closed for NULL/missing approval flags.
         return DocumentActor(auth_id=auth_id, id=str(row["id"]), role=str(row.get("role") or ""),
-                             is_allowed=row.get("is_allowed") is True)
+                             is_allowed=row.get("is_allowed") is True,
+                             name=row.get("name"), email=row.get("email"),
+                             roll_number=row.get("roll_number"),
+                             school_code=row.get("school_code"), course_code=row.get("course_code"))
 
     async def upload_object(self, path: str, contents: bytes, content_type: str) -> None:
         url = f"{self.base_url}/storage/v1/object/documents/{quote(path, safe='/')}"

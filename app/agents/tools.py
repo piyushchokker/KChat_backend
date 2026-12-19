@@ -14,7 +14,8 @@ logger = logging.getLogger(__name__)
 
 
 @tool("search_university_documents", description="Search university documents for verified information relevant to a query.")
-async def rag_retrieval(search_query: str) -> str:
+async def rag_retrieval(search_query: str, school_code: str | None = None,
+                        course_code: str | None = None) -> str:
     """Retrieve and rerank university document chunks for a search query."""
     try:
         candidates = []
@@ -22,11 +23,13 @@ async def rag_retrieval(search_query: str) -> str:
             try:
                 from app.services.graph_rag_service import retrieve_graph_chunks
 
-                candidates = await retrieve_graph_chunks(search_query, top_k=settings.neo4j_candidate_k)
+                candidates = await retrieve_graph_chunks(search_query, top_k=settings.neo4j_candidate_k,
+                                                         school_code=school_code, course_code=course_code)
             except Exception:
                 logger.exception("Neo4j GraphRAG lookup failed; falling back to Qdrant retrieval")
         if not candidates:
-            candidates = await retrieve_top_chunks(search_query, top_k=25)
+            candidates = await retrieve_top_chunks(search_query, top_k=25,
+                                                   school_code=school_code, course_code=course_code)
         reranked = await rerank_chunks(search_query, candidates, top_k=5)
         return json.dumps({"chunks": reranked}, ensure_ascii=False, default=str)
     except Exception as error:

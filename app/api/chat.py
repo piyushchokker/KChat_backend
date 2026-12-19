@@ -37,6 +37,8 @@ async def chat_stream(
         enforce_rate_limit(user_id, action="chat", limit=settings.chat_rate_limit_per_user,
                            window_seconds=settings.chat_rate_limit_window_seconds),
     )
+    if actor.role == "student" and (not actor.school_code or not actor.course_code):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Complete your student school and course before chatting")
 
     query = payload.query.strip()
     if not query:
@@ -83,6 +85,7 @@ async def chat_stream(
             session_store=session_store,
             semantic_cache=semantic_cache,
             observability=observability,
+            student_profile=actor if actor.role == "student" else None,
         ),
         media_type="text/event-stream",
         headers={

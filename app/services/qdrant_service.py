@@ -62,11 +62,19 @@ async def ensure_rag_document_id_index(client: AsyncQdrantClient | None = None) 
 
     qdrant = client or get_qdrant_client()
     info = await qdrant.get_collection(collection_name)
-    if "metadata.document_id" in (info.payload_schema or {}):
-        return
-    await qdrant.create_payload_index(
-        collection_name=collection_name,
-        field_name="metadata.document_id",
-        field_schema=models.PayloadSchemaType.KEYWORD,
-        wait=True,
-    )
+    existing = info.payload_schema or {}
+    for field_name in ("metadata.document_id", "metadata.school_code", "metadata.course_code"):
+        if field_name in existing:
+            continue
+        try:
+            await qdrant.create_payload_index(
+                collection_name=collection_name,
+                field_name=field_name,
+                field_schema=models.PayloadSchemaType.KEYWORD,
+                wait=True,
+            )
+        except Exception:
+            # Another API replica may have created this index concurrently.
+            refreshed = await qdrant.get_collection(collection_name)
+            if field_name not in (refreshed.payload_schema or {}):
+                raise

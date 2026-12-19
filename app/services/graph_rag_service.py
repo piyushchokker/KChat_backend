@@ -276,34 +276,43 @@ async def index_document_graph(
     return completed
 
 
-async def retrieve_graph_chunks(query: str, *, top_k: int = 20) -> list[dict[str, Any]]:
+async def retrieve_graph_chunks(query: str, *, top_k: int = 20,
+                                school_code: str | None = None,
+                                course_code: str | None = None) -> list[dict[str, Any]]:
     """Vector-seed search followed by up to N hops of graph/entity evidence expansion."""
     if not settings.neo4j_enabled:
         return []
     from app.services.embedding_service import embed_query
 
     embedding = await embed_query(query)
+    from app.services.document_scope import allows_document
+
     driver = get_neo4j_driver()
+    scope_clause = (
+        "WHERE ((node.school_code = $school_code AND "
+        "(node.course_code = $course_code OR node.course_code IS NULL OR node.course_code = '')) "
+        "OR ((node.school_code IS NULL OR node.school_code = '' OR node.school_code = '10') "
+        "AND (node.course_code IS NULL OR node.course_code = ''))) "
+        if school_code and course_code else ""
+    )
+    candidate_scope_clause = (
+        "AND ((chunk.school_code = $school_code AND "
+        "(chunk.course_code = $course_code OR chunk.course_code IS NULL OR chunk.course_code = '')) "
+        "OR ((chunk.school_code IS NULL OR chunk.school_code = '' OR chunk.school_code = '10') "
+        "AND (chunk.course_code IS NULL OR chunk.course_code = ''))) "
+        if school_code and course_code else ""
+    )
     cypher = (
         "CALL db.index.vector.queryNodes($index_name, $seed_limit, $embedding) "
         "YIELD node, score "
-        "WITH collect({node: node, score: score}) AS seeds "
-        "WITH seeds, [seed IN seeds | seed.node.id] AS seed_ids "
-        "UNWIND seeds AS seed "
-        "OPTIONAL MATCH (seed.node)-[:MENTIONS]->(entity:KChatEntity) "
+        + scope_clause +
+        "OPTIONAL MATCH (node)-[:MENTIONS]->(entity:KChatEntity) "
+        "OPTIONAL MATCH (entity)<-[:MENTIONS]-(direct_chunk:KChatChunk) "
         "OPTIONAL MATCH (entity)-[:SUBJECT_OF|OBJECT_ENTITY*1.." + str(max(2, min(6, settings.neo4j_graph_hops * 2))) + "]-(neighbor:KChatEntity) "
-        "WITH seeds, seed_ids, collect(DISTINCT entity.id) + collect(DISTINCT neighbor.id) AS discovered "
-        "WITH seeds, seed_ids, [id IN discovered WHERE id IS NOT NULL] AS entity_ids "
-        "UNWIND seed_ids + entity_ids AS id "
-        "OPTIONAL MATCH (seed_chunk:KChatChunk {id: id}) "
-        "OPTIONAL MATCH (entity:KChatEntity {id: id})<-[:MENTIONS]-(related_chunk:KChatChunk) "
-        "WITH seeds, collect(DISTINCT seed_chunk) + collect(DISTINCT related_chunk) AS candidates "
-        "UNWIND candidates AS chunk "
-        "WITH seeds, chunk WHERE chunk IS NOT NULL "
-        "WITH seeds, collect(DISTINCT chunk) AS candidates "
-        "UNWIND candidates AS chunk "
-        "WITH chunk, seeds, reduce(best = 0.0, seed IN seeds | "
-        "CASE WHEN seed.node.id = chunk.id AND seed.score > best THEN seed.score ELSE best END) AS score "
+        "OPTIONAL MATCH (neighbor)<-[:MENTIONS]-(related_chunk:KChatChunk) "
+        "WITH node, score, collect(DISTINCT direct_chunk) + collect(DISTINCT related_chunk) AS related_chunks "
+        "UNWIND [node] + related_chunks AS chunk "
+        "WITH chunk, max(score) AS score WHERE chunk IS NOT NULL " + candidate_scope_clause +
         "RETURN chunk.id AS chunk_id, chunk.text AS text, chunk.document_id AS document_id, "
         "chunk.title AS title, chunk.file_name AS file_name, chunk.storage_path AS storage_path, "
         "chunk.page_number AS page_number, chunk.document_type AS document_type, "
@@ -317,6 +326,8 @@ async def retrieve_graph_chunks(query: str, *, top_k: int = 20) -> list[dict[str
             seed_limit=max(top_k, settings.neo4j_candidate_k),
             result_limit=max(top_k, settings.neo4j_candidate_k) * 2,
             embedding=embedding,
+            school_code=school_code,
+            course_code=course_code,
         )
         records = await result.data()
     chunks: list[dict[str, Any]] = []
@@ -327,6 +338,8 @@ async def retrieve_graph_chunks(query: str, *, top_k: int = 20) -> list[dict[str
                 "document_type", "school_code", "course_code",
             ) if record.get(key) is not None
         }
+        if school_code and course_code and not allows_document(metadata, school_code, course_code):
+            continue
         chunks.append({
             "rank": index + 1, "score": float(record.get("score") or 0.0),
             "page_content": record.get("text") or "", "metadata": metadata,
