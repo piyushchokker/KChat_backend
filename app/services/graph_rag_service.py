@@ -278,18 +278,20 @@ async def index_document_graph(
 
 async def retrieve_graph_chunks(query: str, *, top_k: int = 20,
                                 school_code: str | None = None,
-                                course_code: str | None = None) -> list[dict[str, Any]]:
-    """Vector-seed search followed by up to N hops of graph/entity evidence expansion."""
+                                course_code: str | None = None,
+                                query_vector: list[float] | None = None,
+                                expand_relationships: bool = True) -> list[dict[str, Any]]:
+    """Retrieve vector seeds, optionally expanding their graph relationships."""
     if not settings.neo4j_enabled:
         return []
     from app.services.embedding_service import embed_query
 
-    embedding = await embed_query(query)
+    embedding = query_vector if query_vector is not None else await embed_query(query)
     from app.services.document_scope import allows_document
 
     driver = get_neo4j_driver()
-    scope_clause = (
-        "WITH node, score WHERE ((node.school_code = $school_code AND "
+    scope_clause = "WITH node, score " + (
+        "WHERE ((node.school_code = $school_code AND "
         "(node.course_code = $course_code OR node.course_code IS NULL OR node.course_code = '')) "
         "OR ((node.school_code IS NULL OR node.school_code = '' OR node.school_code = '10') "
         "AND (node.course_code IS NULL OR node.course_code = ''))) "
@@ -302,23 +304,36 @@ async def retrieve_graph_chunks(query: str, *, top_k: int = 20,
         "AND (chunk.course_code IS NULL OR chunk.course_code = ''))) "
         if school_code and course_code else ""
     )
-    cypher = (
+    seed_call = (
         "CALL db.index.vector.queryNodes($index_name, $seed_limit, $embedding) "
-        "YIELD node, score "
-        + scope_clause +
-        "OPTIONAL MATCH (node)-[:MENTIONS]->(entity:KChatEntity) "
-        "OPTIONAL MATCH (entity)<-[:MENTIONS]-(direct_chunk:KChatChunk) "
-        "OPTIONAL MATCH (entity)-[:SUBJECT_OF|OBJECT_ENTITY*1.." + str(max(2, min(6, settings.neo4j_graph_hops * 2))) + "]-(neighbor:KChatEntity) "
-        "OPTIONAL MATCH (neighbor)<-[:MENTIONS]-(related_chunk:KChatChunk) "
-        "WITH node, score, collect(DISTINCT direct_chunk) + collect(DISTINCT related_chunk) AS related_chunks "
-        "UNWIND [node] + related_chunks AS chunk "
-        "WITH chunk, max(score) AS score WHERE chunk IS NOT NULL " + candidate_scope_clause +
-        "RETURN chunk.id AS chunk_id, chunk.text AS text, chunk.document_id AS document_id, "
-        "chunk.title AS title, chunk.file_name AS file_name, chunk.storage_path AS storage_path, "
-        "chunk.page_number AS page_number, chunk.document_type AS document_type, "
-        "chunk.school_code AS school_code, chunk.course_code AS course_code, score "
-        "ORDER BY score DESC LIMIT $result_limit"
+        "YIELD node, score " + scope_clause
     )
+    if expand_relationships:
+        cypher = (
+            seed_call +
+            "OPTIONAL MATCH (node)-[:MENTIONS]->(entity:KChatEntity) "
+            "OPTIONAL MATCH (entity)<-[:MENTIONS]-(direct_chunk:KChatChunk) "
+            "OPTIONAL MATCH (entity)-[:SUBJECT_OF|OBJECT_ENTITY*1.." + str(max(2, min(6, settings.neo4j_graph_hops * 2))) + "]-(neighbor:KChatEntity) "
+            "OPTIONAL MATCH (neighbor)<-[:MENTIONS]-(related_chunk:KChatChunk) "
+            "WITH node, score, collect(DISTINCT direct_chunk) + collect(DISTINCT related_chunk) AS related_chunks "
+            "UNWIND [node] + related_chunks AS chunk "
+            "WITH chunk, max(score) AS score WHERE chunk IS NOT NULL " + candidate_scope_clause +
+            "RETURN chunk.id AS chunk_id, chunk.text AS text, chunk.document_id AS document_id, "
+            "chunk.title AS title, chunk.file_name AS file_name, chunk.storage_path AS storage_path, "
+            "chunk.page_number AS page_number, chunk.document_type AS document_type, "
+            "chunk.school_code AS school_code, chunk.course_code AS course_code, score "
+            "ORDER BY score DESC LIMIT $result_limit"
+        )
+    else:
+        cypher = (
+            seed_call +
+            "WITH node, score WHERE node.text IS NOT NULL AND size(trim(node.text)) >= 40 "
+            "RETURN node.id AS chunk_id, node.text AS text, node.document_id AS document_id, "
+            "node.title AS title, node.file_name AS file_name, node.storage_path AS storage_path, "
+            "node.page_number AS page_number, node.document_type AS document_type, "
+            "node.school_code AS school_code, node.course_code AS course_code, score "
+            "ORDER BY score DESC LIMIT $result_limit"
+        )
     async with driver.session(database=settings.neo4j_database) as session:
         result = await session.run(
             cypher,

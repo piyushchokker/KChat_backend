@@ -92,6 +92,7 @@ async def retrieve_top_chunks(
     top_k: int | None = None,
     school_code: str | None = None,
     course_code: str | None = None,
+    query_vector: list[float] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Retrieve top chunks from the collection configured by `QDRANT_COLLECTION_NAME`.
@@ -113,7 +114,7 @@ async def retrieve_top_chunks(
     scope_filter = qdrant_document_filter(school_code, course_code) if school_code and course_code else None
     client = get_qdrant_client()
     await ensure_rag_collection(client)
-    query_vector = await embed_query(normalized_query)
+    embedding = query_vector if query_vector is not None else await embed_query(normalized_query)
     retrieval_started = time.perf_counter()
 
     dense_vector_name: str | None = None
@@ -148,7 +149,7 @@ async def retrieve_top_chunks(
                     filter=scope_filter,
                 ),
                 models.Prefetch(
-                    query=query_vector,
+                    query=embedding,
                     using=dense_vector_name or settings.qdrant_dense_vector_name,
                     limit=prefetch_k,
                     filter=scope_filter,
@@ -167,7 +168,7 @@ async def retrieve_top_chunks(
         try:
             result = await client.query_points(
                 collection_name=collection_name,
-                query=query_vector,
+                query=embedding,
                 using=vector_name,
                 limit=limit,
                 query_filter=scope_filter,
@@ -181,7 +182,7 @@ async def retrieve_top_chunks(
             )
             result = await client.query_points(
                 collection_name=collection_name,
-                query=query_vector,
+                query=embedding,
                 limit=limit,
                 query_filter=scope_filter,
                 with_payload=True,

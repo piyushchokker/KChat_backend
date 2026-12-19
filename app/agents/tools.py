@@ -1,5 +1,7 @@
 """Tools available to the query routing agent."""
 
+import asyncio
+import hashlib
 import json
 import logging
 from typing import Any
@@ -13,24 +15,113 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 
+def _merge_candidates(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge Qdrant/Neo4j chunks without duplicate copies of the same text."""
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for group in groups:
+        for chunk in group:
+            if not isinstance(chunk, dict):
+                continue
+            metadata = chunk.get("metadata") if isinstance(chunk.get("metadata"), dict) else {}
+            text = str(chunk.get("page_content") or "").strip()
+            if not text:
+                continue
+            identity = (
+                str(metadata.get("document_id") or metadata.get("id") or ""),
+                str(metadata.get("page_number") or ""),
+                hashlib.sha1(text.encode("utf-8")).hexdigest(),
+            )
+            if identity in seen:
+                continue
+            seen.add(identity)
+            merged.append(chunk)
+    return merged
+
+
+def _best_reranker_score(chunks: list[dict[str, Any]]) -> float | None:
+    scores = []
+    for chunk in chunks:
+        metadata = chunk.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("reranker_score") is not None:
+            try:
+                scores.append(float(metadata["reranker_score"]))
+            except (TypeError, ValueError):
+                continue
+    return max(scores) if scores else None
+
+
 @tool("search_university_documents", description="Search university documents for verified information relevant to a query.")
 async def rag_retrieval(search_query: str, school_code: str | None = None,
                         course_code: str | None = None) -> str:
-    """Retrieve and rerank university document chunks for a search query."""
+    """Search Qdrant and Neo4j together, expanding graph evidence when weak."""
     try:
-        candidates = []
-        if settings.neo4j_enabled:
-            try:
-                from app.services.graph_rag_service import retrieve_graph_chunks
+        from app.services.embedding_service import embed_query
 
-                candidates = await retrieve_graph_chunks(search_query, top_k=settings.neo4j_candidate_k,
-                                                         school_code=school_code, course_code=course_code)
+        query_vector = await embed_query(search_query)
+        qdrant_task = retrieve_top_chunks(
+            search_query, top_k=25, school_code=school_code,
+            course_code=course_code, query_vector=query_vector,
+        )
+        graph_task = None
+        if settings.neo4j_enabled:
+            from app.services.graph_rag_service import retrieve_graph_chunks
+            graph_task = retrieve_graph_chunks(
+                search_query, top_k=settings.neo4j_candidate_k,
+                school_code=school_code, course_code=course_code,
+                query_vector=query_vector, expand_relationships=False,
+            )
+
+        if graph_task:
+            qdrant_result, graph_result = await asyncio.gather(
+                qdrant_task, graph_task, return_exceptions=True,
+            )
+            qdrant_chunks = qdrant_result if isinstance(qdrant_result, list) else []
+            graph_chunks = graph_result if isinstance(graph_result, list) else []
+            if isinstance(qdrant_result, BaseException):
+                logger.warning("Qdrant retrieval failed (%s)", type(qdrant_result).__name__)
+            if isinstance(graph_result, BaseException):
+                logger.warning("Neo4j seed retrieval failed (%s)", type(graph_result).__name__)
+        else:
+            qdrant_result = await qdrant_task
+            qdrant_chunks = qdrant_result if isinstance(qdrant_result, list) else []
+            graph_chunks = []
+
+        initial_candidates = _merge_candidates(qdrant_chunks, graph_chunks)
+        initially_ranked = await rerank_chunks(search_query, initial_candidates, top_k=10)
+        confidence = _best_reranker_score(initially_ranked)
+        logger.info(
+            "Hybrid retrieval complete qdrant=%s neo4j_seeds=%s merged=%s best_reranker_score=%s",
+            len(qdrant_chunks), len(graph_chunks), len(initial_candidates),
+            f"{confidence:.3f}" if confidence is not None else "unavailable",
+        )
+
+        final_candidates = initial_candidates
+        should_expand = (
+            settings.neo4j_enabled
+            and (confidence is None or confidence < settings.neo4j_expansion_score_threshold)
+        )
+        if should_expand:
+            from app.services.graph_rag_service import retrieve_graph_chunks
+            try:
+                expanded_graph_chunks = await retrieve_graph_chunks(
+                    search_query,
+                    top_k=max(settings.neo4j_candidate_k * 2, 25),
+                    school_code=school_code,
+                    course_code=course_code,
+                    query_vector=query_vector,
+                    expand_relationships=True,
+                )
+                final_candidates = _merge_candidates(initial_candidates, expanded_graph_chunks)
+                logger.info(
+                    "Neo4j relationship expansion complete expanded=%s merged=%s threshold=%.3f",
+                    len(expanded_graph_chunks), len(final_candidates),
+                    settings.neo4j_expansion_score_threshold,
+                )
             except Exception:
-                logger.exception("Neo4j GraphRAG lookup failed; falling back to Qdrant retrieval")
-        if not candidates:
-            candidates = await retrieve_top_chunks(search_query, top_k=25,
-                                                   school_code=school_code, course_code=course_code)
-        reranked = await rerank_chunks(search_query, candidates, top_k=5)
+                logger.exception("Neo4j relationship expansion failed; keeping initial hybrid candidates")
+
+        reranked = await rerank_chunks(search_query, final_candidates, top_k=5)
         return json.dumps({"chunks": reranked}, ensure_ascii=False, default=str)
     except Exception as error:
         logger.exception("RAG retrieval tool failed")

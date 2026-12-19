@@ -51,6 +51,12 @@ class Settings(BaseSettings):
     neo4j_chunk_vector_index: str = "kchat_chunk_embedding"
     neo4j_candidate_k: int = Field(default=20, ge=1, le=100)
     neo4j_graph_hops: int = Field(default=2, ge=1, le=3)
+    neo4j_expansion_score_threshold: float = Field(
+        default=0.55,
+        ge=0.0,
+        le=1.0,
+        validation_alias=AliasChoices("NEO4J_EXPANSION_SCORE_THRESHOLD"),
+    )
 
     # Retrieval
     # - dense: dense-only vector search
