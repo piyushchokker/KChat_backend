@@ -8,6 +8,7 @@ from langchain_core.tools import tool
 
 from app.services.reranker_service import rerank_chunks
 from app.services.retrieval_service import retrieve_top_chunks
+from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +17,16 @@ logger = logging.getLogger(__name__)
 async def rag_retrieval(search_query: str) -> str:
     """Retrieve and rerank university document chunks for a search query."""
     try:
-        candidates = await retrieve_top_chunks(search_query, top_k=25)
+        candidates = []
+        if settings.neo4j_enabled:
+            try:
+                from app.services.graph_rag_service import retrieve_graph_chunks
+
+                candidates = await retrieve_graph_chunks(search_query, top_k=settings.neo4j_candidate_k)
+            except Exception:
+                logger.exception("Neo4j GraphRAG lookup failed; falling back to Qdrant retrieval")
+        if not candidates:
+            candidates = await retrieve_top_chunks(search_query, top_k=25)
         reranked = await rerank_chunks(search_query, candidates, top_k=5)
         return json.dumps({"chunks": reranked}, ensure_ascii=False, default=str)
     except Exception as error:

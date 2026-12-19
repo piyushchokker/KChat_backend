@@ -631,6 +631,10 @@ async def delete_document(document_id: str, auth: dict[str, Any] = Depends(verif
                 ])),
                 wait=True,
             )
+        if settings.neo4j_enabled:
+            from app.services.graph_rag_service import delete_graph_document
+
+            await delete_graph_document(document_id)
         if storage_path:
             await repository.delete_object(storage_path)
         await repository.request("DELETE", "documents", params={"id": f"eq.{document_id}"}, prefer="return=minimal")

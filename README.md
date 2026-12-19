@@ -35,7 +35,7 @@ flowchart TD
     direction TB
     CHOICE -- Yes --> RQ[Build retrieval query]
     RQ --> RE[Embed retrieval query with OpenAI]
-    RE --> SEARCH[Qdrant university documents<br/>dense search or optional hybrid dense + sparse / RRF]
+    RE --> SEARCH[Configured Qdrant or Neo4j vector seeds<br/>Neo4j expands related entities and evidence chunks]
     SEARCH --> RERANK[Optional Voyage rerank<br/>otherwise use retrieval order]
     RERANK --> CONTEXT[Top chunks + source metadata<br/>RAG prompt + conversation history]
   end
@@ -81,8 +81,10 @@ flowchart LR
   EXTRACT --> CHUNK[Split into chunks<br/>retain page and document metadata]
   CHUNK --> EMBED[Batch OpenAI embeddings]
   EMBED --> INDEX[(Qdrant university<br/>document vectors)]
+  EMBED --> GRAPH[(Neo4j GraphRAG<br/>document → chunk → entity / fact graph<br/>optional, enabled by NEO4J_ENABLED)]
   WORKER -. update status .-> ROW
   INDEX -. searched by .-> RAGQUERY[University RAG branch above]
+  GRAPH -. vector seeds + graph expansion .-> RAGQUERY
 
   classDef storage fill:#ede9fe,stroke:#7c3aed,color:#0f172a
   class STORAGE,ROW,Q,INDEX storage
@@ -97,6 +99,7 @@ Dashed arrows mark supporting state or asynchronous work. The backend emits `sta
 | Supabase | Login, application tables, documents, editable agent prompts |
 | Redis | Session ownership and history, rate limits, JWKS cache, worker queues |
 | Qdrant | University document vectors and semantic answer cache |
+| Neo4j | Optional source-linked entity/fact graph and vector-seeded graph retrieval |
 | OpenAI | Embeddings and streamed answer generation |
 | Jev via OpenRouter | Retrieval routing and cache admission decisions |
 | Voyage / Unstructured | Optional reranking and extraction for supported scanned files |
@@ -143,11 +146,21 @@ Start from [`.env.example`](.env.example). Keep the completed `.env` local.
 | `QDRANT_URL`, `QDRANT_API_KEY` | Qdrant endpoint and key if required |
 | `QDRANT_COLLECTION_NAME` | Exact university-document collection used by retrieval and ingestion |
 | `QDRANT_CACHE_COLLECTION_NAME` | Semantic answer-cache collection |
+| `NEO4J_ENABLED` | Set `true` to enable Neo4j document graph ingestion and graph-augmented retrieval |
+| `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`, `NEO4J_DATABASE` | Neo4j Aura or server connection; password stays backend-only |
+| `NEO4J_CHUNK_VECTOR_INDEX` | Name of the Neo4j vector index for source chunks |
+| `NEO4J_CANDIDATE_K`, `NEO4J_GRAPH_HOPS` | Vector seed count and relation expansion depth |
 | `REDIS_URL` | Redis connection URL; required for production sessions and workers |
 | `OPENROUTER_API_KEY` | Jev key with the default `JEV_PROVIDER=openrouter` |
 | `CORS_ORIGINS` | Comma-separated browser origins if browsers call FastAPI across origins |
 
 The template names the Qdrant collections `university_documents` (`QDRANT_COLLECTION_NAME`) and `semantic_cache` (`QDRANT_CACHE_COLLECTION_NAME`). The backend reads only `QDRANT_COLLECTION_NAME` for document retrieval and ingestion. It creates the named collection if it is missing. The default `text-embedding-3-large` model uses `EMBEDDING_VECTOR_SIZE=3072`. `VOYAGE_API_KEY` and `UNSTRUCTURED_API_KEY` enable optional integrations.
+
+### Neo4j GraphRAG
+
+Set `NEO4J_ENABLED=true` and configure the Neo4j connection variables to enable graph indexing and retrieval. Startup verifies connectivity, creates uniqueness constraints, provisions the configured chunk vector index, and waits for that index to become ready. Document ingestion still extracts and embeds chunks, writes vectors to Qdrant, then adds the same embedded source chunks to Neo4j. An OpenAI extraction pass builds `KChatDocument → KChatChunk → KChatEntity / KChatFact` provenance links. At query time, Neo4j vector search selects seed chunks, then traverses entity relationships to retrieve supporting chunks; the existing reranker and answer prompts consume those chunks and preserve source download links. If GraphRAG lookup fails or finds no candidates, chat falls back to Qdrant.
+
+Scanned PDFs and image-only PDFs/DOCX files require `UNSTRUCTURED_API_KEY` so the existing extraction worker can OCR them before graph extraction. Extraction and graph construction run in the background document worker, not during the upload request. Neo4j extracts facts from each chunk using the configured OpenAI chat model. Backfill already-indexed documents from Qdrant with `python scripts/backfill_neo4j_graph.py` after setting the Neo4j variables; this reuses existing chunk vectors and builds the graph in the background script. Use the admin document delete path to remove graph data. Disabling `NEO4J_ENABLED` leaves Qdrant retrieval active.
 
 For direct TypeSafe access, set `JEV_PROVIDER=typesafe`, `TYPESAFE_API_KEY`, and `JEV_MODEL=jev-latest`. With OpenRouter, use `JEV_MODEL=~typesafe/jev-latest`. `JEV_CONFIDENCE_THRESHOLD` governs both Jev routing and cache admission. Provider keys belong on the backend only.
 

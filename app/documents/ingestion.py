@@ -281,6 +281,16 @@ class DocumentIngestionProcessor:
                         document_id, batch_number, qdrant_batches, len(batch))
         logger.info("✅ document_id=%s stage=qdrant_upsert status=complete collection=%s points=%s elapsed_s=%.3f",
                     document_id, collection, len(points), time.perf_counter() - qdrant_started)
+        if settings.neo4j_enabled:
+            from app.services.graph_rag_service import index_document_graph
+
+            graph_started = time.perf_counter()
+            await index_document_graph(
+                document_id=document_id, filename=filename, chunks=chunks,
+                embeddings=vectors, metadata={**record, "storage_path": path},
+            )
+            logger.info("✅ document_id=%s stage=neo4j_graph_index status=complete chunks=%s elapsed_s=%.3f",
+                        document_id, len(chunks), time.perf_counter() - graph_started)
         await self.repository.update_processing_status(document_id, "embedded")
         logger.info("✅ document_id=%s stage=file_job_status status=embedded", document_id)
         return len(points)

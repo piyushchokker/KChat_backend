@@ -61,6 +61,14 @@ async def _check_qdrant() -> None:
         await get_semantic_cache().ensure_collection()
 
 
+async def _check_neo4j() -> None:
+    if not settings.neo4j_enabled:
+        raise HealthCheckSkipped("NEO4J_ENABLED is false")
+    from app.services.graph_rag_service import get_neo4j_driver
+
+    await get_neo4j_driver().verify_connectivity()
+
+
 async def _check_document_parsers() -> None:
     from app.documents.ingestion import LocalDocumentTextExtractor
 
@@ -193,6 +201,8 @@ def _configured_checks() -> dict[str, Check]:
         "Unstructured Transform v2": _check_unstructured_api,
         "Local Document Parsers": _check_document_parsers,
     }
+    if settings.neo4j_enabled:
+        checks["Neo4j GraphRAG"] = _check_neo4j
     # Both providers have non-billable availability probes. Jev remains
     # optional: the query router falls back to OpenAI if this provider is down.
     if (settings.jev_provider == "openrouter" and settings.openrouter_api_key) or (

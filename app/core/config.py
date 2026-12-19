@@ -42,6 +42,16 @@ class Settings(BaseSettings):
     qdrant_cache_collection_name: str = "my-cache-collection"
     retrieval_top_k: int = 5
 
+    # Optional Neo4j GraphRAG store. Qdrant remains the chunk/vector fallback and cache store.
+    neo4j_enabled: bool = False
+    neo4j_uri: str | None = None
+    neo4j_username: str = "neo4j"
+    neo4j_password: str | None = None
+    neo4j_database: str = "neo4j"
+    neo4j_chunk_vector_index: str = "kchat_chunk_embedding"
+    neo4j_candidate_k: int = Field(default=20, ge=1, le=100)
+    neo4j_graph_hops: int = Field(default=2, ge=1, le=3)
+
     # Retrieval
     # - dense: dense-only vector search
     # - hybrid: dense + sparse (BM25-style) fusion via Qdrant Query API

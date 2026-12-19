@@ -208,7 +208,14 @@ class HybridDocumentTextExtractor:
             local_result = self.local.extract(filename, contents)
         except (ValueError, ImportError, NotImplementedError):
             local_result = []
-        if local_result and any(text.strip() for text, _ in local_result):
+        searchable_chars = sum(len(text.strip()) for text, _ in local_result)
+        likely_partial_pdf = (
+            extension == ".pdf" and bool(local_result)
+            and searchable_chars < max(120, len(local_result) * 80)
+        )
+        if local_result and any(text.strip() for text, _ in local_result) and not (
+            likely_partial_pdf and settings.unstructured_api_key
+        ):
             logger.info("✅ stage=local_extraction status=complete file=%s sections=%s",
                         re.sub(r"[\r\n\t]", " ", PurePosixPath(filename).name)[:120], len(local_result))
             return local_result
@@ -217,7 +224,7 @@ class HybridDocumentTextExtractor:
                 "Unstructured Transform API v2 does not support legacy .doc; convert the file to .docx."
             )
         if settings.unstructured_api_key and extension in TRANSFORM_V2_SUPPORTED_EXTENSIONS:
-            logger.info("↪ stage=local_extraction status=no_searchable_text file=%s next=unstructured_transform_v2",
+            logger.info("↪ stage=local_extraction status=partial_or_no_text file=%s next=unstructured_transform_v2",
                         re.sub(r"[\r\n\t]", " ", PurePosixPath(filename).name)[:120])
             return self.remote.extract(filename, contents)
         logger.warning("⚠️ stage=text_extraction status=empty file=%s remote_fallback=%s",

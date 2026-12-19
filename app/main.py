@@ -85,6 +85,10 @@ async def _startup_preload_models() -> None:
     # Provision schemas before health checks and workers can access the stores.
     # A failed initialization must stop startup in every environment so the
     # server never advertises readiness against an incomplete database.
+    if settings.neo4j_enabled:
+        from app.services.graph_rag_service import initialize_graph_store
+
+        await initialize_graph_store()
     app.state.datastore_initialization = await initialize_datastores()
     await get_agent_prompt_revision()
     try:
@@ -166,3 +170,6 @@ async def _shutdown_document_worker() -> None:
     await close_rate_limiter()
     await close_jwks_cache()
     await close_repository_clients()
+    from app.services.graph_rag_service import close_graph_store
+
+    await close_graph_store()
