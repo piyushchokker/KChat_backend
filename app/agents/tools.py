@@ -96,32 +96,49 @@ async def rag_retrieval(search_query: str, school_code: str | None = None,
             f"{confidence:.3f}" if confidence is not None else "unavailable",
         )
 
-        final_candidates = initial_candidates
-        should_expand = (
-            settings.neo4j_enabled
-            and (confidence is None or confidence < settings.neo4j_expansion_score_threshold)
-        )
-        if should_expand:
+        ranked_candidates = initially_ranked
+        if settings.neo4j_enabled:
             from app.services.graph_rag_service import retrieve_graph_chunks
-            try:
-                expanded_graph_chunks = await retrieve_graph_chunks(
-                    search_query,
-                    top_k=max(settings.neo4j_candidate_k * 2, 25),
-                    school_code=school_code,
-                    course_code=course_code,
-                    query_vector=query_vector,
-                    expand_relationships=True,
+            for round_number in range(2, settings.neo4j_retrieval_max_rounds + 1):
+                if confidence is not None and confidence >= settings.neo4j_expansion_score_threshold:
+                    break
+
+                try:
+                    expanded_graph_chunks = await retrieve_graph_chunks(
+                        search_query,
+                        top_k=max(settings.neo4j_candidate_k * round_number, 25),
+                        school_code=school_code,
+                        course_code=course_code,
+                        query_vector=query_vector,
+                        expand_relationships=True,
+                        graph_hops=min(round_number, settings.neo4j_graph_hops),
+                    )
+                except Exception:
+                    logger.exception(
+                        "Neo4j relationship expansion failed round=%s; keeping current candidates",
+                        round_number,
+                    )
+                    break
+
+                expanded_candidates = _merge_candidates(initial_candidates, expanded_graph_chunks)
+                if len(expanded_candidates) == len(initial_candidates):
+                    logger.info("Neo4j expansion stopped round=%s reason=no_new_candidates", round_number)
+                    break
+
+                initial_candidates = expanded_candidates
+                ranked_candidates = await rerank_chunks(
+                    search_query, initial_candidates, top_k=10,
                 )
-                final_candidates = _merge_candidates(initial_candidates, expanded_graph_chunks)
+                confidence = _best_reranker_score(ranked_candidates)
                 logger.info(
-                    "Neo4j relationship expansion complete expanded=%s merged=%s threshold=%.3f",
-                    len(expanded_graph_chunks), len(final_candidates),
+                    "Hybrid retrieval expansion round=%s/%s graph_candidates=%s merged=%s best_reranker_score=%s threshold=%.3f",
+                    round_number, settings.neo4j_retrieval_max_rounds,
+                    len(expanded_graph_chunks), len(initial_candidates),
+                    f"{confidence:.3f}" if confidence is not None else "unavailable",
                     settings.neo4j_expansion_score_threshold,
                 )
-            except Exception:
-                logger.exception("Neo4j relationship expansion failed; keeping initial hybrid candidates")
 
-        reranked = await rerank_chunks(search_query, final_candidates, top_k=5)
+        reranked = ranked_candidates[:5]
         return json.dumps({"chunks": reranked}, ensure_ascii=False, default=str)
     except Exception as error:
         logger.exception("RAG retrieval tool failed")

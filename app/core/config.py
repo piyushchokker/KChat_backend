@@ -57,6 +57,12 @@ class Settings(BaseSettings):
         le=1.0,
         validation_alias=AliasChoices("NEO4J_EXPANSION_SCORE_THRESHOLD"),
     )
+    neo4j_retrieval_max_rounds: int = Field(
+        default=3,
+        ge=1,
+        le=3,
+        validation_alias=AliasChoices("NEO4J_RETRIEVAL_MAX_ROUNDS"),
+    )
 
     # Retrieval
     # - dense: dense-only vector search

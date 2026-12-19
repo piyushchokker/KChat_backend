@@ -280,7 +280,8 @@ async def retrieve_graph_chunks(query: str, *, top_k: int = 20,
                                 school_code: str | None = None,
                                 course_code: str | None = None,
                                 query_vector: list[float] | None = None,
-                                expand_relationships: bool = True) -> list[dict[str, Any]]:
+                                expand_relationships: bool = True,
+                                graph_hops: int | None = None) -> list[dict[str, Any]]:
     """Retrieve vector seeds, optionally expanding their graph relationships."""
     if not settings.neo4j_enabled:
         return []
@@ -309,11 +310,13 @@ async def retrieve_graph_chunks(query: str, *, top_k: int = 20,
         "YIELD node, score " + scope_clause
     )
     if expand_relationships:
+        hop_count = graph_hops if graph_hops is not None else settings.neo4j_graph_hops
+        relationship_max_hops = max(2, min(6, int(hop_count) * 2))
         cypher = (
             seed_call +
             "OPTIONAL MATCH (node)-[:MENTIONS]->(entity:KChatEntity) "
             "OPTIONAL MATCH (entity)<-[:MENTIONS]-(direct_chunk:KChatChunk) "
-            "OPTIONAL MATCH (entity)-[:SUBJECT_OF|OBJECT_ENTITY*1.." + str(max(2, min(6, settings.neo4j_graph_hops * 2))) + "]-(neighbor:KChatEntity) "
+            "OPTIONAL MATCH (entity)-[:SUBJECT_OF|OBJECT_ENTITY*1.." + str(relationship_max_hops) + "]-(neighbor:KChatEntity) "
             "OPTIONAL MATCH (neighbor)<-[:MENTIONS]-(related_chunk:KChatChunk) "
             "WITH node, score, collect(DISTINCT direct_chunk) + collect(DISTINCT related_chunk) AS related_chunks "
             "UNWIND [node] + related_chunks AS chunk "
